@@ -3317,6 +3317,55 @@ class TestEditorSplit(Base):
         self.assertEqual(b['content'].split('\n')[0], 'KEEP-second A',
                          '另一栏的改动没存上（静默丢改动）')
 
+    # ── 8.5 焦点即当前窗口 ──────────────────────────────────
+    def test_focus_moves_active_window_without_mouse(self):
+        """不经过鼠标、只用 focus() 也要切当前窗口。
+
+        vim 的规则是「谁有光标谁接收命令」。只靠 mousedown 切的话，
+        插件/脚本切标签页之后，代码以为在 1 号窗口、实际焦点已在 0 号，
+        `dd` 就删到另一栏去了（实测：折行折到了另一栏）。
+        """
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        self.page.evaluate('() => window.panes[1].cm.focus()')
+        self.page.wait_for_timeout(300)
+        self.assertEqual(self.split_state()['act'], 1)
+        self.page.evaluate('() => window.panes[0].cm.focus()')
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.split_state()['act'], 0,
+                         'focus() 没切当前窗口，之后按键会落到错的那栏')
+        # dd 必须删 0 号那栏的第一行
+        self.page.keyboard.type('dd')
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate('() => window.panes[0].cm.getLine(0)'),
+                         'beta two', 'dd 没删到当前窗口')
+        self.assertEqual(self.page.evaluate('() => window.panes[1].cm.getLine(0)'),
+                         'second A', 'dd 删到了另一栏')
+
+    # ── 8.6 打开分屏期间不留空窗期 ───────────────────────────
+    def test_vsplit_other_page_has_content_before_window_exists(self):
+        """`:vsplit <页>` 必须**先取内容、再建窗口**。
+
+        原来顺序反了：先建空窗口、异步填内容。中间那段空窗期里用户
+        一打字，内容到达时 setValue 就把用户打的字抹掉；反过来若这期间
+        按了 :wa，磁盘上会只剩用户刚敲的那几个字（实测：原本 2 行的
+        页面被写成 'BBB-'）。两次都丢数据。
+        """
+        self.open_editor()
+        # openSplit 返回 promise，等它 resolve 之后再检查 —— 此刻窗口才存在
+        got = self.page.evaluate("""() => openSplit('%s', 'v').then(() => ({
+            panes: window.panes.length,
+            content: window.panes[1].cm.getValue(),
+            name: window.panes[1].name
+        }))""" % self.PAGE2)
+        self.assertEqual(got['panes'], 2)
+        self.assertEqual(got['name'], self.PAGE2)
+        self.assertEqual(got['content'], 'second A\nsecond B',
+                         '窗口建出来时内容就已经在里面（不能有空的中间态）')
+        # 连带：这一栏一开出来就必须是干净的，否则 :close 会被拦
+        self.assertFalse(self.page.evaluate('() => !window.panes[1].cm.isClean()'),
+                         '新开的栏一出来就是脏的 → :close 会被拦住')
+
     # ── 9. 不串页 ────────────────────────────────────────────
     def test_reopen_editor_after_split_has_no_stale_pane(self):
         """退出再进编辑态，不能把上一次分屏的**另一页**留在 1 号窗口里。"""

@@ -2021,6 +2021,17 @@ function wirePane(p) {
    * 这里只负责把「当前窗口」换掉，顺序不影响光标落点。 */
   const w = c.getWrapperElement();
   w.addEventListener('mousedown', () => { if (p.i !== act) setActivePane(p.i); }, true);
+  /* 焦点进到哪一栏，哪一栏就是当前窗口 —— 这是 vim 的规则
+   * （谁有光标谁接收命令）。只靠 mousedown 不够：插件、脚本、
+   * 切标签页都会调用 cm.focus()，那时代码里以为在 1 号窗口、实际焦点
+   * 已经在 0 号，按键就落到错的地方（实测：折行折到了另一栏）。
+   *
+   * 用 focusin（会冒泡）而不是 focus（不冒泡），并且挂到实例的输入域上，
+   * 因为只有真正可输入的元素才会收到它。 */
+  const ta = c.getInputField && c.getInputField();
+  if (ta) {
+    ta.addEventListener('focus', () => { if (p.i !== act) setActivePane(p.i); });
+  }
 
   installImePassthrough(c);
 }
@@ -2130,7 +2141,7 @@ function closePane(force) {
  *
  * 返回值一定要给出去：开窗失败（比如已经开着）要能区分成功与否。
  */
-function openSplit(arg, dir) {
+async function openSplit(arg, dir) {
   if (!state.editing) { toast('先进入编辑态（space e / :e 页面）', 'warn'); return false; }
   if (isSplit()) { toast('已经分屏了，:close 先关一栏'); return false; }
   splitDir = dir === 'h' ? 'h' : 'v';
@@ -2138,6 +2149,26 @@ function openSplit(arg, dir) {
   const base = panes[0];
   const name = String(arg || '').trim();
   const sameFile = !name || name.toLowerCase() === String(base.name || '').toLowerCase();
+
+  /* 不同页面：**先把内容取回来，再建窗口**。
+   *
+   * 原来这里是「先建空窗口、异步填内容」，中间存在一段空窗期：
+   *   · 用户在这期间打字 → 内容到达时 setValue 把用户打的字抹掉
+   *   · 或者反过来，用户打的字被当成正文，:wa 把「只剩几个字」存进磁盘
+   *     （实测：磁盘上原本 2 行的页面被写成 'BBB-'）
+   * 两次都不一样、都丢数据。内容到手再建实例，这个窗口根本不存在。 */
+  let initial = '';
+  if (!sameFile) {
+    toast('打开 ' + name + '…');
+    try {
+      const pg = await getPage(name);
+      initial = (pg && pg.content) || '';
+    } catch (e) {
+      initial = '';        // 不存在 → 新页面，留空等 :w 创建
+    }
+    /* await 期间用户可能已经改了主意（比如关掉编辑器 / 又开了另一栏） */
+    if (!state.editing || isSplit()) return false;
+  }
 
   /* 先把版面切过去，再建实例 —— CodeMirror 建在一个 display:none 的
    * 容器里会拿到 0 尺寸，之后 refresh 也只是「知道自己是 0 高」，
@@ -2173,41 +2204,27 @@ function openSplit(arg, dir) {
     try { inst.markClean(); } catch (e) {}
     p1.dirty = false;
   } else {
-    inst.setValue('');
+    /* 内容已经在建实例之前就取回来了（见函数开头），这里直接写进去。
+     * setValue 推进 generation，所以要 clearHistory + markClean，
+     * 让这一栏一开始就是干净的（否则 :close 立刻被拦）。 */
+    inst.setValue(initial);
+    try { inst.clearHistory(); inst.markClean(); } catch (e) {}
+    p1.dirty = false;
+    /* 第二栏是另一个页面 → 它也该出现在 tabline 里（vim 里两个窗口看
+     * 两个文件，:ls 就是两条）。原先只有 openEditor 会 addBuffer。 */
+    addBuffer(p1.name);
   }
 
   wirePane(p1);
   state.current = p1.name;
   setStatusName(p1.name, false);
   applySplitLayout();
+  renderTabline();
   renderPaneBar();
+  STATUS.words.textContent = inst.getValue().length + ' 字';
   setTimeout(() => { try { inst.refresh(); inst.focus(); } catch (e) {} }, 30);
-  if (sameFile) toast('分屏：同一个文件，两处各自看');
-  else toast('分屏：' + (p1.name || '(新页面)'));
-
-  if (!sameFile) {
-    getPage(p1.name).then(pg => {
-      if (!panes[1] || panes[1].name !== p1.name) return;
-      inst.setValue(pg.content || '');
-      /* 这里可以清历史：两个**不同**页面各有一份独立文档。
-       * 同文件的假分屏走的是上面那条分支（共享历史，绝不能清）。 */
-      inst.clearHistory();
-      /* setValue 推进了 generation，不 markClean 的话这一栏一打开就是脏的
-       * （:close 直接被拦）。 */
-      try { inst.markClean(); } catch (e) {}
-      p1.dirty = false;
-      /* 第二栏是另一个页面 → 它也该出现在 tabline 里（vim 里两个窗口
-       * 看两个文件，:ls 就是两条）。原先只有 openEditor 会 addBuffer，
-       * 走 :vsplit <页面> 进不来第二栏的名字。 */
-      addBuffer(p1.name);
-      if (act === 1) {
-        STATUS.words.textContent = (pg.content || '').length + ' 字';
-        setStatusName(p1.name, false);
-      }
-      renderPaneBar();
-      renderTabline();
-    }).catch(() => { /* 新页面：留空，等 :w 时创建 */ });
-  }
+  toast(sameFile ? '分屏：同一个文件，两处各自看'
+    : '分屏：' + (p1.name || '(新页面)'));
   return true;
 }
 
