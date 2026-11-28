@@ -31,7 +31,7 @@ kb/
 ├── tests/               # 单元测试 + 前端 e2e（Playwright，真浏览器跑 vim 键位）
 ├── scripts/             # 运维脚本（时区修复、reindex）
 ├── templates/index.html # 页面外壳：设计 token(CSS) + DOM 骨架 + vendor 加载（987 行）
-├── static/app.js        # 全部应用逻辑：路由/状态/渲染/编辑器/vim 层/窗口（5595 行）
+├── static/app.js        # 全部应用逻辑：路由/状态/渲染/编辑器/vim 层/窗口（5650 行）
 ├── static/plugin.js     # 插件内核（lazy.nvim 模型：spec 登记 + lazy 触发）
 ├── static/panel.js      # 面板容器（overlay / dock / full 三种模式）
 ├── static/plugins/      # 8 个插件（sidebar/gantt/hint/toc/health/saved-search/manager/autosave-hint）
@@ -193,6 +193,11 @@ CREATE VIRTUAL TABLE pages_fts USING fts5(
   - 日期范围筛选
   - 优先级颜色（p1 红 / p2 橙 / p3 黄 / p4 绿）
   - **循环任务预览**：未来 2 个周期以半透明条展示
+  - **拖拽写回**：拖动条子（或拉左右把手）改日期，松手就写回任务页那一行
+    —— 起始日期和 `due:` 一起改，`rec:` / `[[链接]]` / `done:` 原样保留。
+    原来拉完只改了内存、一刷新就回弹（磁盘上什么都没变）。现在写回前先
+    重新读一次页面、按**原文内容**定位那一行；行已变或重名行不止一条就
+    拒写并说明原因，绝不猜。没有 `due:` 的任务只横拖时不会凭空补出 `due:`
   - 悬浮弹窗：日期、优先级、关联链接、重复语法
 - 任务来源：指定 KB 页面，解析语法：
 

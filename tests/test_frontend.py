@@ -3383,5 +3383,151 @@ class TestEditorSplit(Base):
                          '编辑器里不是刚打开的页面')
 
 
+# ══════════════════════════════════════════════════════════
+# 31. 甘特图拖拽写回（frappe-gantt → 任务页那一行）
+#
+# 原来 on_date_change 根本没接：用户拖了半天，一刷新条子回原地，
+# 磁盘上什么都没变 —— 又是「用户以为存了、其实没存」那一类。
+# 这里断言的全是**磁盘上的那一行**，不是 toast。
+# ══════════════════════════════════════════════════════════
+
+class TestGanttDragWriteBack(Base):
+    PAGE = '__e2e-gantt-scratch'
+    NO_DUE = 'p1 2026-01-05 无截止任务\np2 2026-01-05 第二条 due:2026-01-12\n'
+    WITH_DUE = 'p1 2026-01-05 有截止 due:2026-01-09\np2 2026-01-05 第二条 due:2026-01-12\n'
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(900)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(
+            '(n) => { localStorage.setItem("kb-task-page", n);'
+            ' localStorage.setItem("kb-task-page-current", n); }', self.PAGE)
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            self.page.evaluate(
+                '() => { localStorage.removeItem("kb-task-page");'
+                ' localStorage.removeItem("kb-task-page-current"); }')
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+            self.assertEqual(self.page.evaluate(self.EXISTS_JS, self.PAGE), 404)
+        finally:
+            super().tearDown()
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+    EXISTS_JS = TestChineseInput.EXISTS_JS
+    READ_JS = ('async (n) => { const r = await fetch(window.__KB_BASE__ + '
+               '"/api/pages/" + n); return (await r.json()).content; }')
+    PUT_JS = ('async ([n, c]) => { await fetch(window.__KB_BASE__ + "/api/pages/" + n,'
+              ' {method: "PUT", headers: {"Content-Type": "application/json"},'
+              '  body: JSON.stringify({content: c})}); }')
+
+    def open_gantt(self, body, mode='Day'):
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, body])
+        self.page.goto(URL + '/gantt', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(2600)
+        self.page.select_option('#gantt-mode', mode)
+        self.page.wait_for_timeout(1300)
+
+    def drag_first_bar(self, dx=200):
+        box = self.page.locator('.bar-wrapper').first.bounding_box()
+        cx, cy = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        self.page.mouse.move(cx, cy)
+        self.page.mouse.down()
+        for i in range(1, 21):
+            self.page.mouse.move(cx + i * dx / 20, cy)
+            self.page.wait_for_timeout(15)
+        self.page.mouse.up()
+        self.page.wait_for_timeout(2400)
+        return self.page.evaluate(
+            '() => document.getElementById("toast").textContent')
+
+    def test_drag_bar_writes_dates_back_to_the_page(self):
+        """横拖整条 → 起始日期和 due 都写到磁盘上，刷新不回弹。
+
+        这是最核心的一条：拖拽要真的落到文件里。vendor 传给回调的是
+        Date 对象，第一版把它当 'YYYY-MM-DD' 字符串判断，每次都被
+        当成「日期没变」，一条都不写。
+        """
+        self.open_gantt(self.WITH_DUE)
+        before = self.page.evaluate(self.READ_JS, self.PAGE)
+        toast = self.drag_first_bar()
+        after = self.page.evaluate(self.READ_JS, self.PAGE)
+        self.assertNotEqual(after, before, '拖拽后磁盘内容没变（写回没生效）')
+        line0 = after.split('\n')[0]
+        self.assertIn('有截止', line0)
+        self.assertRegex(line0, r'^p1 \d{4}-\d{2}-\d{2} 有截止 due:\d{4}-\d{2}-\d{2}$')
+        self.assertNotIn('2026-01-05', line0, '起始日期没变')
+        self.assertEqual(after.split('\n')[1], self.WITH_DUE.split('\n')[1],
+                         '不该动到别的行: %r' % after)
+        self.assertIn('已写回', toast)
+        # 刷新之后位置也得是新的（不是只在内存里改了）
+        self.page.goto(URL + '/gantt', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(2400)
+        self.assertEqual(self.page.evaluate(self.READ_JS, self.PAGE), after,
+                         '刷新后磁盘上又不是新日期了')
+
+    def test_no_due_task_keeps_having_no_due_when_just_moved(self):
+        """无 due 的任务只横拖（不改时长）→ 只改起始日期，不许偷偷补 due。
+
+        甘特对「没有截止日期」是按「起点 + 1 天」画的。如果拖拽照着这个
+        框写回 due:，等于把「没有截止日期」这个事实改掉了。
+        """
+        self.open_gantt(self.NO_DUE)
+        self.drag_first_bar()
+        line0 = self.page.evaluate(self.READ_JS, self.PAGE).split('\n')[0]
+        self.assertIn('无截止任务', line0)
+        self.assertNotIn('due:', line0, '本来没有 due，拖一下却被补上了: %r' % line0)
+        self.assertNotIn('2026-01-05', line0)
+
+    def test_resize_right_handle_sets_due(self):
+        """拉右把手（真的在改时长）→ 这时才该写 due:。"""
+        self.open_gantt(self.NO_DUE)
+        handle = self.page.locator('.bar-wrapper').first.locator('.handle.right')
+        box = handle.bounding_box()
+        cx, cy = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        self.page.mouse.move(cx, cy)
+        self.page.mouse.down()
+        for i in range(1, 21):
+            self.page.mouse.move(cx + i * 10, cy)
+            self.page.wait_for_timeout(15)
+        self.page.mouse.up()
+        self.page.wait_for_timeout(2400)
+        line0 = self.page.evaluate(self.READ_JS, self.PAGE).split('\n')[0]
+        self.assertIn('due:', line0, '拉长之后没写 due: %r' % line0)
+        self.assertRegex(line0,
+                         r'^p1 \d{4}-\d{2}-\d{2} 无截止任务 due:\d{4}-\d{2}-\d{2}$')
+
+    def test_rec_and_links_survive_the_rewrite(self):
+        """改日期不能吃掉 rec: / [[链接]] / 标题里的空格。"""
+        body = ('p1 2026-01-05 有周期 [[某页]] 的活 due:2026-01-09 rec:1w\n'
+                'p2 2026-01-05 第二条 due:2026-01-12\n')
+        self.open_gantt(body)
+        self.drag_first_bar()
+        line0 = self.page.evaluate(self.READ_JS, self.PAGE).split('\n')[0]
+        self.assertIn('[[某页]]', line0, '链接被吃掉了: %r' % line0)
+        self.assertIn('rec:1w', line0, 'rec 被吃掉了: %r' % line0)
+        self.assertRegex(line0, r'due:\d{4}-\d{2}-\d{2} rec:1w$')
+
+    def test_refuses_when_the_line_changed_meanwhile(self):
+        """拖拽期间那一行被别处改过 → 拒写，并且不覆盖别人的改动。
+
+        写到错的行上比没写更糟：用户会以为自己的改动已经保存，
+        而别人的改动却没了。
+        """
+        self.open_gantt(self.WITH_DUE)
+        cur = self.page.evaluate(self.READ_JS, self.PAGE)
+        self.page.evaluate(self.PUT_JS,
+                           [self.PAGE, cur.replace('有截止', '被别人改过的任务')])
+        toast = self.drag_first_bar()
+        after = self.page.evaluate(self.READ_JS, self.PAGE)
+        self.assertIn('已经被改动过', toast)
+        self.assertIn('被别人改过', after, '拖拽把别人的改动覆盖掉了')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
