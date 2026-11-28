@@ -3280,7 +3280,44 @@ class TestEditorSplit(Base):
         self.assertFalse(st['editing'], ':q! 没退出编辑态')
         self.assertEqual(st['n'], 1, ':q! 之后分屏没被收掉')
 
-    # ── 8. 不串页 ────────────────────────────────────────────
+    # ── 8. 静默丢改动的回归（这条是全轮最重要的） ────────────
+    def test_save_on_leave_saves_the_dirty_pane_not_the_active_one(self):
+        """另一栏脏、当前窗口干净时选「保存并继续」—— 必须存**脏的那栏**。
+
+        原先 guardDirtyNav 里是 saveEditor()（只存当前窗口）。当前窗口恰好
+        是干净那栏时，存了个 no-op 就照常导航，脏那栏的改动随分屏一起消失。
+        实测磁盘上仍是原内容 —— 与甘特拖拽同一类：用户说了「保存」，
+        结果什么都没存上。
+        """
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        # 在 1 号窗口（PAGE2）制造改动
+        self.page.evaluate('() => { const c = window.panes[1].cm;'
+                           ' c.focus(); c.setCursor({line: 0, ch: 0}); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.type('i')
+        self.page.keyboard.type('KEEP-')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(300)
+        # 切到 0 号窗口（干净的那一栏）
+        self.page.evaluate("""() => window.panes[0].cm.getWrapperElement()
+            .dispatchEvent(new MouseEvent('mousedown', {bubbles: true}))""")
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate('() => window.panes.map(p => p.dirty)'),
+                         [False, True], '前置条件不对：应该是「当前干净、另一栏脏」')
+        # 触发离开编辑态 → 弹询问 → 选「保存并继续」
+        self.page.evaluate('() => { navigate("page", "KB"); }')
+        self.page.wait_for_timeout(800)
+        pick = "document.querySelector('#pick-list .row[data-pick=\"w\"]')"
+        self.assertIsNotNone(self.page.evaluate('() => ' + pick),
+                             '没有弹「有未保存改动」的询问框')
+        self.page.evaluate('() => ' + pick + '.click()')
+        self.page.wait_for_timeout(3000)
+        b = self.api_json('/pages/' + self.PAGE2)
+        self.assertEqual(b['content'].split('\n')[0], 'KEEP-second A',
+                         '另一栏的改动没存上（静默丢改动）')
+
+    # ── 9. 不串页 ────────────────────────────────────────────
     def test_reopen_editor_after_split_has_no_stale_pane(self):
         """退出再进编辑态，不能把上一次分屏的**另一页**留在 1 号窗口里。"""
         self.open_editor()

@@ -795,8 +795,19 @@ async function guardDirtyNav(target, arg) {
     ]);
   if (choice === 'c' || choice === null) return false;
   if (choice === 'd') { clearDirtyAll(); draftClear(); return true; }
-  try { await saveEditor(); return true; }
-  catch (e) { toast('保存失败：' + e.message, 'error'); return false; }
+  /* 「保存并继续」必须存**所有**脏窗口。
+   *
+   * 原先这里是 saveEditor()，只存当前窗口。分屏时当前窗口可能恰好是
+   * **干净**的那一栏，于是：询问是针对另一栏弹的 → 用户选「保存」→
+   * 存的是干净那栏（no-op）→ 照常导航 → 脏那栏的改动随分屏一起消失。
+   * 实测：磁盘上 B 页仍是 B1/B2，用户改的 DIRTY- 不见了（静默丢改动）。
+   *
+   * 与甘特拖拽是同一类错误：用户明确表达了要保存，却什么也没存上。 */
+  try {
+    await saveAllPanes();
+    if (dirtyAny()) { toast('还有窗口没存上，先留在编辑器里', 'error'); return false; }
+    return true;
+  } catch (e) { toast('保存失败：' + e.message, 'error'); return false; }
 }
 
 function routeKey(target, arg) {
@@ -2027,6 +2038,9 @@ function setActivePane(i) {
   setMode(cm.state.vim && cm.state.vim.insertMode ? 'insert' : 'normal');
   refreshPos();
   renderPaneBar();
+  /* tabline 的高亮必须跟着换 —— 它按 state.current 判定当前 tab，
+   * 切窗口后不改就等于高亮一直在旧标签上（实测踩到）。 */
+  renderTabline();
   const v = cm.getValue();
   STATUS.words.textContent = v.length + ' 字';
   /* 真的把焦点搬过去 —— 只改 act 不改焦点，用户按 <C-w>w 之后打字
@@ -2135,6 +2149,11 @@ function openSplit(arg, dir) {
   act = 1;
   const host = SettingsHost();
   const inst = CodeMirror(host, cmOptions());
+  /* touch 模式默认是直接可输入（keyMap=default）。新窗口必须跟着，
+   * 否则手机上第二栏会突然要求按 vim 键才能打字 —— 同一个设备里
+   * 两栏输入方式不一样，比不支持分屏还糟。wirePane 里也有这条，
+   * 但那条 setTimeout 排在后面；这里先设一次，保证建出来就是对的。 */
+  if (isTouchUi()) inst.setOption('keyMap', 'default');
   p1.cm = inst;
   cm = inst;
 
@@ -2173,9 +2192,20 @@ function openSplit(arg, dir) {
       /* 这里可以清历史：两个**不同**页面各有一份独立文档。
        * 同文件的假分屏走的是上面那条分支（共享历史，绝不能清）。 */
       inst.clearHistory();
+      /* setValue 推进了 generation，不 markClean 的话这一栏一打开就是脏的
+       * （:close 直接被拦）。 */
+      try { inst.markClean(); } catch (e) {}
       p1.dirty = false;
-      if (act === 1) STATUS.words.textContent = (pg.content || '').length + ' 字';
+      /* 第二栏是另一个页面 → 它也该出现在 tabline 里（vim 里两个窗口
+       * 看两个文件，:ls 就是两条）。原先只有 openEditor 会 addBuffer，
+       * 走 :vsplit <页面> 进不来第二栏的名字。 */
+      addBuffer(p1.name);
+      if (act === 1) {
+        STATUS.words.textContent = (pg.content || '').length + ' 字';
+        setStatusName(p1.name, false);
+      }
       renderPaneBar();
+      renderTabline();
     }).catch(() => { /* 新页面：留空，等 :w 时创建 */ });
   }
   return true;
@@ -2321,8 +2351,8 @@ function initCM() {
   defineEx('qa', quitAll);
   defineEx('qall', quitAll);
 
-  defineEx('wq', () => { saveEditor().then(() => closeEditor()); });
-  defineEx('x', () => { if (dirtyAny()) saveEditor().then(() => closeEditor()); else closeEditor(); });
+  defineEx('wq', () => { saveAllPanes().then(() => closeEditor()); });
+  defineEx('x', () => { if (dirtyAny()) saveAllPanes().then(() => closeEditor()); else closeEditor(); });
 
   /* ── 行操作：:t / :co / :copy 与 :m / :move ─────────────────────
    * vim 里复制/移动行的两个主力命令。CodeMirror 的 vim 只实现了 :m（作为
@@ -2937,12 +2967,12 @@ function togglePreview() {
  * 一样的正文，白白多一条版本快照。 */
 async function saveAllPanes() {
   if (!isSplit()) return saveEditor();
-  const seen = new Set();
+  /* 按**文档**去重，不是按 p.linked 标志 —— 标志只记录「怎么开的」，
+   * 而真正决定「是不是同一份内容」的是 history 对象。
+   * 同文件的两个窗口只存一次，否则会写两遍一样的正文、多一条版本快照。 */
   const todo = [];
   for (const p of panes) {
-    const key = p.linked ? 'doc:' + panes[0].i : 'name:' + (p.name || '').toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (todo.some(q => sameDoc(q.cm, p.cm))) continue;
     todo.push(p);
   }
   const prev = act;
@@ -3030,6 +3060,14 @@ async function renameCurrent(newName) {
     });
     invalidateCache();
     state.buffers = state.buffers.map(b => b === old ? newName : b);
+    /* 分屏时同一页可能开在两栏里 —— 两个窗口的 name 都要改，
+     * 否则右边那栏还挂着旧名字（:w 会写到一个已经不存在的页）。 */
+    panes.forEach(p => {
+      if ((p.name || '').toLowerCase() === old.toLowerCase()) {
+        p.name = newName;
+        setPaneName(p);
+      }
+    });
     state.current = newName;
     $('ed-name').textContent = newName;
     renderTabline();
@@ -3537,10 +3575,10 @@ function runCommand(name, args) {
     case 'q!': case 'qall':
       state.editing = false; clearDirtyAll(); if (isSplit()) dropSplit(true);
       return navigate('page', state.current || '');
-    case 'wq': return state.editing ? saveEditor().then(closeEditor) : toast('不在编辑状态');
+    case 'wq': return state.editing ? saveAllPanes().then(closeEditor) : toast('不在编辑状态');
     case 'x':
       if (!state.editing) return toast('不在编辑状态');
-      return dirtyAny() ? saveEditor().then(closeEditor) : closeEditor();
+      return dirtyAny() ? saveAllPanes().then(closeEditor) : closeEditor();
     case 'e': case 'edit':
       if (!arg) return state.current ? openEditor(state.current, null, ++navToken) : toast('需要页面名');
       return openEditor(arg, null, ++navToken);
