@@ -768,7 +768,8 @@ function navigate(target, arg, opts) {
     dispatch(target, arg);
   };
   // 有未保存改动 → 先问，避免误丢（pcall 保持同步语义：无改动时行为完全不变）
-  if (state.editing && editorDirty) {
+  // 分屏时**任一**窗口脏都要拦 —— 否则一栏的改动会随着换页无声消失。
+  if (state.editing && dirtyAny()) {
     return guardDirtyNav(target, arg).then(ok => { if (ok) go(); });
   }
   go();
@@ -781,8 +782,9 @@ let pendingNav = null;
 let navGuardBusy = false;
 
 async function guardDirtyNav(target, arg) {
-  if (!state.editing || !editorDirty) return true;
-  const name = state.current || '(新页面)';
+  if (!state.editing || !dirtyAny()) return true;
+  const dirtyNames = panes.filter(p => p.dirty).map(p => p.name || p.linkName || '(新页面)');
+  const name = dirtyNames.length > 1 ? dirtyNames.join(' / ') : (dirtyNames[0] || '(新页面)');
   const choice = await promptChoice(
     `「${name}」有未保存的改动`,
     '保存后继续 / 丢弃改动继续 / 留在这里',
@@ -792,7 +794,7 @@ async function guardDirtyNav(target, arg) {
       { key: 'c', label: '留在这里      Esc' },
     ]);
   if (choice === 'c' || choice === null) return false;
-  if (choice === 'd') { editorDirty = false; draftClear(); return true; }
+  if (choice === 'd') { clearDirtyAll(); draftClear(); return true; }
   try { await saveEditor(); return true; }
   catch (e) { toast('保存失败：' + e.message, 'error'); return false; }
 }
@@ -809,8 +811,12 @@ function dispatch(target, arg) {
   saveScrollPos();
   scrollRouteKey = routeKey(target, arg);
 
-  // 离开编辑器（除了仍在编辑态的子路由）
-  if (target !== 'edit' && target !== 'new') state.editing = false;
+  // 离开编辑器（除了仍在编辑态的子路由）。分屏一并收掉 —— 但是脏窗口
+  // 不放行：宁可留着两栏让用户先处理，也不能静默丢改动。
+  if (target !== 'edit' && target !== 'new') {
+    state.editing = false;
+    if (isSplit() && !dirtyAny()) dropSplit(true);
+  }
   // 上下文变了 → 动作坞要跟着换（touch 模式下才有可见效果）
   if (typeof renderFxPanel === 'function') renderFxPanel();
   switch (target) {
@@ -1017,20 +1023,23 @@ function pickBuffer() {
 
 function toggleLineNumbers() {
   if (!cm) return toast('编辑器还没打开过');
-  cm.setOption('lineNumbers', !cm.getOption('lineNumbers'));
-  toast('行号 ' + (cm.getOption('lineNumbers') ? '开' : '关'));
+  const want = !cm.getOption('lineNumbers');
+  /* 两个窗口都要跟着切 —— 分屏后只切一边，看起来像两个软件 */
+  panes.forEach(p => { try { p.cm.setOption('lineNumbers', want); } catch (e) {} });
+  toast('行号 ' + (want ? '开' : '关'));
 }
 
 function toggleLineWrapping() {
   if (!cm) return toast('编辑器还没打开过');
-  cm.setOption('lineWrapping', !cm.getOption('lineWrapping'));
-  toast('软换行 ' + (cm.getOption('lineWrapping') ? '开' : '关'));
+  const want = !cm.getOption('lineWrapping');
+  panes.forEach(p => { try { p.cm.setOption('lineWrapping', want); } catch (e) {} });
+  toast('软换行 ' + (want ? '开' : '关'));
 }
 
 function discardAndClose() {
   if (!state.editing) return toast('不在编辑状态');
-  editorDirty = false;
-  draftClear();
+  clearDirtyAll();
+  panes.forEach(p => draftClear(p.name));
   closeEditor();
 }
 
@@ -1050,6 +1059,9 @@ function enterView(mode) {
   view.style.display = mode === 'editor' ? 'none' : '';
   STATUS.pos.textContent = 'Ln 1, Col 1';
   STATUS.words.textContent = '';
+  /* 版面是窗口数量决定的，每次进视图都要重算一遍 —— 否则从阅读态
+   * 进编辑态时 split-v/split-h 类可能还留在 #ed-wrap 上。 */
+  applySplitLayout();
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -1722,8 +1734,70 @@ async function showJournal(date, token) {
    编辑器（CodeMirror + vim）
    ══════════════════════════════════════════════════════════ */
 
-let cm = null;
-let editorDirty = false;
+/* ── 窗口（vim 的 window）─────────────────────────────────────
+ *
+ * 用户原话：「加分屏，不添加按钮而是绑定快捷键，类似文件管理器分屏是 F3」。
+ * 文件管理器分屏看的是**两个不同的目录** —— 所以这里必须能开两个不同的
+ * 页面，而不是「同一页看两处」的假分屏。两种情况都支持：
+ *
+ *   :vsplit            同一个页面两个窗口（各看一处，nvim 的默认语义）
+ *                      用 CodeMirror 的 linkedDoc 实现：共享文档与撤销
+ *                      历史，光标/滚动/折叠各自独立（实测见探针）
+ *   :vsplit <页面>     两个不同页面，各自一份文档、各自存盘
+ *
+ * 一个窗口 = 一块 CodeMirror 实例。panes[0] 永远是模板里 #cm 上的那个，
+ * panes[1] 在 #cm2host 里按需创建、关屏时销毁。
+ *
+ * act 是当前窗口下标。下面这几个全局量是「当前窗口」的镜像，
+ * 别处一律通过它们访问 —— 不要直接摸 panes[act]：
+ *     cm            = panes[act].cm
+ *     state.current = panes[act].name
+ *     dirty()       = panes[act].dirty
+ *
+ * 为什么保留镜像而不是处处写 panes[act]：文件里 cm.xxx 有 100 多处、
+ * 状态读写近 20 处，全改成函数调用等于重写整个编辑器层，而镜像量
+ * 只有一个地方改（setActivePane），出错面反而更小。
+ * ────────────────────────────────────────────────────────────── */
+const panes = [];
+let act = 0;
+let splitDir = 'v';          // v = 左右两栏，h = 上下两栏
+
+let cm = null;               // 恒等于 panes[act].cm —— 别直接赋值
+
+/* 「同一个文档」的正确定义是**共享同一份历史**，不是「同一个 Doc 对象」。
+ *
+ * linkedDoc 造出来的是一份**新的 Doc**，它与原 Doc 共享 history，
+ * 但 cleanGeneration 是各自独立的（CodeMirror 源码里 cleanGeneration
+ * 挂在 Doc 实例上，markClean 只改自己那个）。
+ * 于是会出现：0 号窗口 undo 回去了 → 它干净；1 号窗口的 cleanGeneration
+ * 还是老值 → 它仍算脏。实测就是这样（probe_dirty 的 D 步）。
+ *
+ * 所以判「同一文档」必须看 history 是不是同一个对象。 */
+function sameDoc(a, b) {
+  if (!a || !b) return false;
+  try { return a.getDoc().history === b.getDoc().history; } catch (e) { return false; }
+}
+function markCleanAll(after) {
+  if (!after) return;
+  panes.forEach(p => { try { if (sameDoc(p.cm, after) || p.cm.getDoc() === after.getDoc()) p.cm.markClean(); } catch (e) {} });
+}
+
+function dirty(p) { const q = p || panes[act]; return !!(q && q.dirty); }
+function dirtyAny() { return panes.some(q => q.dirty); }
+/* 清脏标记。带第二个参数就只清那一个窗口。 */
+function setDirty(v, p) {
+  const q = p || panes[act];
+  if (q) q.dirty = !!v;
+}
+function clearDirtyAll() { panes.forEach(q => { q.dirty = false; }); }
+
+function refreshPos() {
+  if (!cm) return;
+  const c = cm.getCursor();
+  STATUS.pos.textContent = 'Ln ' + (c.line + 1) + ', Col ' + (c.ch + 1);
+}
+
+function isSplit() { return panes.length > 1; }
 
 /* ── 中文输入法在 normal 模式下把按键全吃掉 ─────────────────────
  *
@@ -1832,9 +1906,10 @@ function kbClipFallback(s) {
   }
 }
 
-function initCM() {
-  if (cm) return cm;
-  cm = CodeMirror.fromTextArea($('cm'), {
+/* 建实例的参数。两个窗口必须**完全相同** —— 否则分屏后两块编辑器的
+ * 字体、缩进、键位会不一致，用起来像两个不同的软件。 */
+function cmOptions() {
+  return {
     mode: 'markdown',
     theme: 'catppuccin',
     lineNumbers: true,
@@ -1855,7 +1930,314 @@ function initCM() {
         return CodeMirror.Pass;
       },
     },
+  };
+}
+
+/* 造一个窗口描述对象。inst 是已经建好的 CodeMirror 实例。 */
+function newPane(i, inst) {
+  return { i: i, cm: inst, name: '', dirty: false, linked: false, baseDoc: null };
+}
+
+/* 给窗口挂上所有监听。窗口 0 与窗口 1 走的是同一份代码 —— 原先这些
+ * 监听都写在 initCM 里，只对「那一个 cm」生效；分屏后第二个窗口不会
+ * 有字数统计、位置显示、草稿保存、输入法透传，等于半个编辑器。
+ * 这类「初始化逻辑绑死在单例上」的写法，加第二个实例时必然漏。 */
+function wirePane(p) {
+  const c = p.cm;
+
+  /* 插件注册的 CodeMirror 扩展（补全等）—— 每个窗口都要装，
+   * 否则分屏后另一半没有 [[ 补全 */
+  if (window.KB && typeof window.KB.cmExt === 'function') {
+    for (const fn of window.KB.cmExt()) { try { fn(c); } catch (e) { console.warn('[cm ext]', e); } }
+  }
+  if (window.KB && window.KB.trigger) window.KB.trigger('editor', { cm: c });
+
+  // 按当前输入模式决定 vim 键位是否启用（touch 默认直接可输入）
+  if (isTouchUi()) {
+    c.setOption('keyMap', 'default');
+    setTimeout(() => { try { c.focus(); } catch (e) {} }, 40);
+  }
+
+  c.on('vim-mode-change', (e) => {
+    if (!e) return;
+    /* 只有当前窗口改状态栏模式 —— 不然在 1 号窗口按 i，
+     * 0 号窗口的 NORMAL 也会变成 INSERT */
+    if (p.i === act) setMode(e.mode === 'replace' ? 'replace' : e.mode);
+    if (e.mode === 'insert') closeWhichKey();
+    // 输入法状态：非 insert 模式下中文输入法会把普通模式按键吃掉，
+    // 用 statusline 提示（vim 里没有这问题，浏览器有）
+    try {
+      const ta = c.getInputField();
+      if (ta) ta.style.imeMode = e.mode === 'insert' ? 'auto' : 'active';
+    } catch (err) {}
   });
+
+  c.on('change', () => {
+    /* 脏标记用 CodeMirror 自己的 isClean —— **不要**自己维护一个布尔。
+     *
+     * 原先是一个全局 editorDirty，分屏后在一栏里改字，另一栏也会被当成
+     * 「有未保存改动」，:q 就拦人。
+     *
+     * 换成手写 p.dirty 之后又出现两个新问题（都实测过）：
+     *   · linkedDoc 的共享文档：在 0 号改一下，1 号窗口的 change 也响，
+     *     两栏都标脏 —— 但它们本来就是**同一个文档**，撤一次就没改动；
+     *   · undo 回到保存时的内容，仍然算脏（vim 里这时 :q 是放行的）。
+     * CodeMirror 的 generation 机制正好就是 vim 的「修改代数」：
+     * markClean 记一个代数，isClean 只要代数没变就是干净，undo 回去也干净。
+     */
+    p.dirty = !c.isClean();
+    /* 「脏不脏」是**文档级**的，不是窗口级：同一份文档的两个窗口，
+     * 一个撤销回到保存点，两个都该变干净（vim 里就是看修改代数）。
+     * CodeMirror 的 cleanGeneration 存在各自的 Doc 上，所以这里把
+     * 「变干净」这件事广播给共享同一份历史的窗口。实测：不广播的话
+     * 0 号窗口 undo 回去了，1 号仍算脏，:close 白拦一次。 */
+    if (!p.dirty) markCleanAll(c);
+    if (p.i === act) setStatusName(p.name, p.dirty);
+    if (p.dirty) draftSave(p.name, c);
+    if (p.i === act) {
+      STATUS.words.textContent = c.getValue().length + ' 字';
+      if ($('editor').classList.contains('preview-on')) updatePreview();
+    }
+    if (p.i === 0 || act === 1) renderPaneBar();
+  });
+
+  c.on('cursorActivity', () => {
+    if (p.i === act) refreshPos();
+  });
+
+  /* 点一下另一个窗口就切过去（vim 里鼠标点窗口也是切窗口）。
+   * 用 mousedown 的捕获阶段：CodeMirror 自己会在 mousedown 里置光标，
+   * 这里只负责把「当前窗口」换掉，顺序不影响光标落点。 */
+  const w = c.getWrapperElement();
+  w.addEventListener('mousedown', () => { if (p.i !== act) setActivePane(p.i); }, true);
+
+  installImePassthrough(c);
+}
+
+/* 切当前窗口：把镜像量（cm / state.current / 模式显示）换过去。 */
+function setActivePane(i) {
+  if (!panes[i] || panes[i].i === act) return;
+  act = panes[i].i;
+  cm = panes[act].cm;
+  state.current = panes[act].name;
+  const ed = $('editor');
+  ed.classList.toggle('focus-1', act === 1);
+  ed.classList.toggle('focus-0', act === 0);
+  setStatusName(state.current, panes[act].dirty);
+  setMode(cm.state.vim && cm.state.vim.insertMode ? 'insert' : 'normal');
+  refreshPos();
+  renderPaneBar();
+  const v = cm.getValue();
+  STATUS.words.textContent = v.length + ' 字';
+  /* 真的把焦点搬过去 —— 只改 act 不改焦点，用户按 <C-w>w 之后打字
+   * 还是打进原来那一栏，等于切窗口没生效（实测踩到）。 */
+  setTimeout(() => {
+    try { cm.refresh(); cm.focus(); } catch (e) {}
+  }, 0);
+}
+
+/* 分屏时每个窗口顶部的名字条（nvim 里这部分信息在 statusline，
+ * 这里只有一条 statusline，所以挂在窗口顶上）。 */
+function renderPaneBar() {
+  const p1 = panes[1];
+  if (!p1) return;
+  const n1 = $('ed-name-1');
+  if (n1) {
+    const mark = p1.dirty ? ' <span class="dirty">●</span>' : '';
+    n1.innerHTML = escapeHtml(p1.name || p1.linkName || '(新页面)') + mark;
+  }
+  const h1 = $('ed-hint-1');
+  if (h1) {
+    if (p1.linked) {
+      const cur = p1.cm.getCursor();
+      h1.textContent = '同一个文件 · 第 ' + (cur.line + 1) + ' 行 · :close 关掉这栏';
+    } else if (!p1.name) {
+      h1.textContent = '输入页面名后 :w 保存';
+    } else {
+      h1.textContent = '';
+    }
+  }
+}
+
+/* 把 #ed-wrap 的布局切到分屏 / 单栏。 */
+function applySplitLayout() {
+  const wrap = $('ed-wrap');
+  const ed = $('editor');
+  if (!wrap || !ed) return;
+  const on = isSplit();
+  ed.classList.toggle('split', on);
+  wrap.classList.toggle('split-v', on && splitDir === 'v');
+  wrap.classList.toggle('split-h', on && splitDir === 'h');
+  const pane1 = $('ed-pane-1');
+  if (pane1) pane1.hidden = !on;
+  ed.classList.toggle('focus-0', on && act === 0);
+  ed.classList.toggle('focus-1', on && act === 1);
+}
+
+/* 关掉 1 号窗口：销毁实例、解除文档关联、拉回单栏。
+ * 有未保存改动时**不许静默丢弃** —— 这是本项目的底线（甘特图那次的教训）。 */
+function closePane(force) {
+  const p1 = panes[1];
+  if (!p1) return toast('没有第二个窗口');
+  /* 有未保存改动就拦 —— 但要说清**怎么办**（光说「不行」等于把人卡住）。
+   * force 来自 :close!（与 :q! 同一套 `!` 规则）。 */
+  if (dirty(p1) && !force) {
+    return toast('另一栏有未保存改动：那边 :w 存 → :close 关，或 :close! 丢弃', 'warn');
+  }
+  if (force) setDirty(false, p1);
+  const c1 = p1.cm;
+  const p0 = panes[0];
+  try {
+    if (p1.linked && p0) {
+      const d0 = p0.cm.getDoc();
+      if (d0 && c1.getDoc()) d0.unlinkDoc(c1.getDoc());
+    }
+  } catch (e) { console.warn('[unlink]', e); }
+  try { c1.getWrapperElement().remove(); } catch (e) {}
+  const host = $('cm2host');
+  if (host) host.innerHTML = '';
+  panes.length = 1;
+  act = 0;
+  cm = panes[0].cm;
+  state.current = panes[0].name;
+  draftClear();
+  applySplitLayout();
+  setStatusName(state.current, panes[0].dirty);
+  setTimeout(() => { try { cm.refresh(); cm.focus(); } catch (e) {} }, 0);
+  toast('已关掉另一栏');
+}
+
+/* 开第二个窗口。
+ *
+ * arg 为空 → nvim 的 `:vsplit` 默认语义：**同一个文件两个窗口**，
+ *           各看一处（可以对照着改同一段的两头）。
+ * arg 是页面名 → 文件管理器式的两栏对照，各自独立存盘。
+ * dir:'h' → 上下两栏（vim 的 :split）。
+ *
+ * 返回值一定要给出去：开窗失败（比如已经开着）要能区分成功与否。
+ */
+function openSplit(arg, dir) {
+  if (!state.editing) { toast('先进入编辑态（space e / :e 页面）', 'warn'); return false; }
+  if (isSplit()) { toast('已经分屏了，:close 先关一栏'); return false; }
+  splitDir = dir === 'h' ? 'h' : 'v';
+
+  const base = panes[0];
+  const name = String(arg || '').trim();
+  const sameFile = !name || name.toLowerCase() === String(base.name || '').toLowerCase();
+
+  /* 先把版面切过去，再建实例 —— CodeMirror 建在一个 display:none 的
+   * 容器里会拿到 0 尺寸，之后 refresh 也只是「知道自己是 0 高」，
+   * 内容看起来是空白（探针实测：隐藏 pane 里 CM 的 clientHeight=0）。 */
+  const p1 = { i: 1, cm: null, name: sameFile ? base.name : name, dirty: false,
+               linked: sameFile, baseDoc: null, linkName: name || null };
+  panes.push(p1);
+  applySplitLayout();
+  act = 1;
+  const host = SettingsHost();
+  const inst = CodeMirror(host, cmOptions());
+  p1.cm = inst;
+  cm = inst;
+
+  if (sameFile) {
+    /* linkedDoc：共享文档 + 共享撤销历史，光标/滚动/折叠各自独立
+     * （探针实测：改一边另一边立刻看到，undo 也能穿过分屏期间的编辑） */
+    const d = base.cm.getDoc().linkedDoc({ sharedHist: true });
+    /* 换文档就完事 —— **不要**再 setValue(d.getValue())。
+     * 那是「把同一份内容清空再抄回去」，会发一次 change，
+     * 把刚开出来的窗口标成脏，于是 :close 立刻被拦下（实测踩到）。
+     * linkedDoc 本身就是同一份文档，内容已经在里面了。 */
+    inst.swapDoc(d);
+    p1.baseDoc = base.cm.getDoc();
+    /* 新 Doc 对象的 cleanGeneration 是默认值 1，与共享历史的当前代数
+     * 一般不一致 —— 不 markClean 一下，这个窗口一开出来就是「脏」的
+     * （实测：分屏后 1 号 isClean=false，:close 直接被拦）。 */
+    try { inst.markClean(); } catch (e) {}
+    p1.dirty = false;
+  } else {
+    inst.setValue('');
+  }
+
+  wirePane(p1);
+  state.current = p1.name;
+  setStatusName(p1.name, false);
+  applySplitLayout();
+  renderPaneBar();
+  setTimeout(() => { try { inst.refresh(); inst.focus(); } catch (e) {} }, 30);
+  if (sameFile) toast('分屏：同一个文件，两处各自看');
+  else toast('分屏：' + (p1.name || '(新页面)'));
+
+  if (!sameFile) {
+    getPage(p1.name).then(pg => {
+      if (!panes[1] || panes[1].name !== p1.name) return;
+      inst.setValue(pg.content || '');
+      /* 这里可以清历史：两个**不同**页面各有一份独立文档。
+       * 同文件的假分屏走的是上面那条分支（共享历史，绝不能清）。 */
+      inst.clearHistory();
+      p1.dirty = false;
+      if (act === 1) STATUS.words.textContent = (pg.content || '').length + ' 字';
+      renderPaneBar();
+    }).catch(() => { /* 新页面：留空，等 :w 时创建 */ });
+  }
+  return true;
+}
+
+function SettingsHost() { return $('cm2host'); }
+
+/* <C-w>w —— 在窗口之间轮转。两栏就是「切到另一栏」。 */
+function nextPane() {
+  if (!isSplit()) { toast('没有第二个窗口（space w v 开一个）', 'warn'); return; }
+  setActivePane(1 - act);
+  toast('窗口 ' + (act + 1) + ' / ' + panes.length);
+}
+
+/* 窗口名字条 / 提示条：单栏时写 #ed-name/#ed-hint，分屏时 1 号窗口
+ * 还有自己的一套（#ed-name-1/#ed-hint-1）。集中在这两个函数里，
+ * 免得每个调用点都要自己判断有没有分屏。 */
+function setPaneName(p) {
+  if (!p) return;
+  const el = p.i === 0 ? $('ed-name') : $('ed-name-1');
+  if (el) el.textContent = p.name ? p.name : '(新页面)';
+  renderPaneBar();
+}
+function setPaneHint(text) {
+  const h = $('ed-hint');
+  if (h) h.textContent = text || '';
+  renderPaneBar();
+}
+
+/* 收掉分屏。
+ * force = 只拆版面、不检查脏（调用方已经确认过没有未保存改动）。
+ * 返回 true 表示真的收掉了。 */
+function dropSplit(force) {
+  if (!isSplit()) return false;
+  if (!force && dirtyAny()) return false;
+  const p1 = panes[1];
+  const p0 = panes[0];
+  try {
+    if (p1.linked && p0 && p0.cm && p1.cm) {
+      const d0 = p0.cm.getDoc();
+      if (d0 && p1.cm.getDoc()) d0.unlinkDoc(p1.cm.getDoc());
+    }
+  } catch (e) { console.warn('[unlink]', e); }
+  try { p1.cm.getWrapperElement().remove(); } catch (e) {}
+  const host = $('cm2host');
+  if (host) host.innerHTML = '';
+  panes.length = 1;
+  act = 0;
+  cm = panes[0].cm;
+  state.current = panes[0].name;
+  applySplitLayout();
+  renderPaneBar();
+  return true;
+}
+
+function initCM() {
+  if (panes.length) return panes[act].cm;
+  const inst = CodeMirror.fromTextArea($('cm'), cmOptions());
+  const p = newPane(0, inst);
+  panes.push(p);
+  act = 0;
+  cm = inst;
 
   /* ── yy / yiw → 系统剪贴板（T-070） ─────────────────────────────
    * CodeMirror 的 vim 插件把复制完全封闭在内存寄存器里，一次都不碰
@@ -1884,45 +2266,8 @@ function initCM() {
     }
   } catch (e) { console.warn('[vim clipboard]', e); }
 
-  // 插件注册的 CodeMirror 扩展（补全等）
-  if (window.KB && typeof window.KB.cmExt === 'function') {
-    for (const fn of window.KB.cmExt()) { try { fn(cm); } catch (e) { console.warn('[cm ext]', e); } }
-  }
-  if (window.KB && window.KB.trigger) window.KB.trigger('editor', { cm });
-
-  // 按当前输入模式决定 vim 键位是否启用（touch 默认直接可输入）
-  if (isTouchUi()) {
-    cm.setOption('keyMap', 'default');
-    setTimeout(() => { try { cm.focus(); } catch (e) {} }, 40);
-  }
-
-  cm.on('vim-mode-change', (e) => {
-    if (!e) return;
-    setMode(e.mode === 'replace' ? 'replace' : e.mode);
-    if (e.mode === 'insert') closeWhichKey();
-    // 输入法状态：非 insert 模式下中文输入法会把普通模式按键吃掉，
-    // 用 statusline 提示（vim 里没有这问题，浏览器有）
-    try {
-      const ta = cm.getInputField();
-      if (ta) ta.style.imeMode = e.mode === 'insert' ? 'auto' : 'active';
-    } catch (err) {}
-  });
+  wirePane(p);
   setMode('normal');
-
-  cm.on('change', () => {
-    if (!editorDirty) { editorDirty = true; setStatusName(state.current, true); }
-    const v = cm.getValue();
-    STATUS.words.textContent = v.length + ' 字';
-    draftSave();
-    if ($('editor').classList.contains('preview-on')) updatePreview();
-  });
-
-  cm.on('cursorActivity', () => {
-    const c = cm.getCursor();
-    STATUS.pos.textContent = 'Ln ' + (c.line + 1) + ', Col ' + (c.ch + 1);
-  });
-
-  installImePassthrough(cm);
 
   // nvim-ish Ex 命令（编辑态下的 :xxx）
   /* 第三个参数 prefix 是给「短名」用的：defineEx('delete', fn, 'd') 之后
@@ -1950,14 +2295,18 @@ function initCM() {
 
   defineEx('w', () => saveEditor());
   defineEx('write', () => saveEditor());
-  defineEx('wa', () => saveEditor());        // 只有一个「文件」，:wa == :w
-  defineEx('wall', () => saveEditor());
+  /* vim 的 :wa / :wall 是「写所有窗口」。单栏时 == :w；分屏两个不同
+   * 页面时才真正有区别（这也是分屏最常用的场景之一：两个页面一起存）。
+   * 同文件的假分屏只有一个文档，存一次就够（saveAllPanes 会去重）。 */
+  defineEx('wa', () => saveAllPanes());
+  const saveAll = () => saveAllPanes();
+  defineEx('wall', () => saveAll());
 
   defineEx('q', (a) => (bang(a) ? discardAndClose() : closeEditor()));
   defineEx('quit', (a) => (bang(a) ? discardAndClose() : closeEditor()));
   /* vim 的 :bd 关缓冲；有未保存改动时要 :bd! 才丢 —— 与 :q! 同一套规则。 */
   const bdel = (a) => {
-    if (bang(a) && state.editing) { editorDirty = false; draftClear(); }
+    if (bang(a) && state.editing) { clearDirtyAll(); draftClear(); }
     closeCurrentBuffer();
   };
   defineEx('bd', bdel);
@@ -1973,7 +2322,7 @@ function initCM() {
   defineEx('qall', quitAll);
 
   defineEx('wq', () => { saveEditor().then(() => closeEditor()); });
-  defineEx('x', () => { if (editorDirty) saveEditor().then(() => closeEditor()); else closeEditor(); });
+  defineEx('x', () => { if (dirtyAny()) saveEditor().then(() => closeEditor()); else closeEditor(); });
 
   /* ── 行操作：:t / :co / :copy 与 :m / :move ─────────────────────
    * vim 里复制/移动行的两个主力命令。CodeMirror 的 vim 只实现了 :m（作为
@@ -2212,6 +2561,34 @@ function initCM() {
     });
     CodeMirror.Vim.mapCommand('zR', 'action', 'kbUnfoldAll', {}, {});
     CodeMirror.Vim.mapCommand('zM', 'action', 'kbFoldAll', {}, {});
+
+    /* ── Ctrl-w 前缀：vim 的窗口命令 ─────────────────────────────
+     *
+     * CodeMirror 的 vim 把 <C-w> 在 normal 模式注册成一个 **idle**
+     * （源码注释写着 "ignore C-w in normal mode"），于是 <C-w>w 之类
+     * 的后续键根本走不到。要用它就必须先 unmap 掉那条 idle。
+     *
+     * 浏览器那边：Ctrl-w 是「关闭标签页」，但**只在页面没拦 keydown
+     * 的时候**才生效。实测（探针 probe_cw2）：编辑器 normal 模式下
+     * Ctrl-w 的 keydown 被 CodeMirror preventDefault 掉了
+     * （prevented: true），标签页没关。所以只要焦点在编辑器里，
+     * 映射 <C-w> 系列是安全的；焦点不在编辑器（阅读态）时不映射，
+     * 也就不会有人误按关闭标签页。
+     *
+     * 键位一一对齐 vim：w 轮转 / v 竖分 / s 横分 / c 关 / o 只留 / q 关。 */
+    CodeMirror.Vim.unmap('<C-w>', 'normal');
+    const winCmds = {
+      w: () => nextPane(),
+      v: () => openSplit('', 'v'),
+      s: () => openSplit('', 'h'),
+      c: () => closePane(),
+      o: () => closePane(),
+      q: () => closePane(),
+    };
+    for (const k of Object.keys(winCmds)) {
+      CodeMirror.Vim.defineAction('kbWin_' + k, winCmds[k]);
+      CodeMirror.Vim.mapCommand('<C-w>' + k, 'action', 'kbWin_' + k, {}, {});
+    }
   } catch (e) {
     console.warn('[kb] vim 扩展注册失败', e);
   }
@@ -2353,7 +2730,7 @@ function initCM() {
    * 缓冲区被清空。nvim 里 :e! 是「丢弃改动，重新读这个文件」。 */
   const editCmd = (a) => {
     if (bang(a)) {
-      if (editorDirty) { editorDirty = false; draftClear(); toast('已丢弃改动，重新读取'); }
+      if (dirtyAny()) { clearDirtyAll(); draftClear(); toast('已丢弃改动，重新读取'); }
       else toast('已重新读取');
       return openEditor(state.current || '', null, ++navToken);
     }
@@ -2395,14 +2772,30 @@ function initCM() {
   defineEx('blast', () => runCommand('blast', []));
   defineEx('ls', () => runCommand('buffers', []));
   defineEx('buffers', () => runCommand('buffers', []));
-  defineEx('only', () => runCommand('only', []));
+  /* :only 在 vim 里是「只留当前窗口」；没有分屏时它等价于关掉别的缓冲。
+   * 分屏时**不能**走 closeOtherBuffers（那会连另一个窗口的页面一起关掉）。 */
+  defineEx('only', () => (isSplit() ? closePane() : runCommand('only', [])));
   defineEx('noh', () => runCommand('noh', []));
+
+  /* ── 分屏（:vsplit / :split / :close）──────────────────────────
+   * vim 的窗口命令。用户原话「加分屏，不添加按钮而是绑定快捷键，
+   * 类似文件管理器分屏是 F3」—— 所以这里全部走命令/键位，不点按钮。
+   *
+   * 短名按 vim 的缩写：:vs / :sp / :clo / :on。
+   * 注意 :vsplit 的参数是**页面名**（本应用里「文件」就是页面），
+   * 空参数才是 nvim 的「同文件两窗口」。 */
+  const splitCmd = (dir) => (a) => {
+    openSplit(String(Array.isArray(a) ? a.join(' ') : (a || '')).trim(), dir);
+  };
+  defineEx('vsplit', splitCmd('v'), 'vs');
+  defineEx('split', splitCmd('h'), 'sp');
+  defineEx('close', (a) => closePane(bang(a)), 'clo');
 
   /* :up / :update = 有改动才写（vim 的 :update 语义，避免无谓的保存请求
    * 和版本快照）。:wa 在有多个缓冲时也该全部写；这里单页应用只有一个
    * 编辑器，等价于 :w，但保留名字免得报未知命令。 */
-  defineEx('up', () => (editorDirty ? saveEditor() : toast('没有改动')));
-  defineEx('update', () => (editorDirty ? saveEditor() : toast('没有改动')));
+  defineEx('up', () => (dirtyAny() ? saveEditor() : toast('没有改动')));
+  defineEx('update', () => (dirtyAny() ? saveEditor() : toast('没有改动')));
 
   /* :earlier / :later = 按时间回退/前进，网页编辑器里没有历史时间轴，
    * 退化成 undo / redo —— 语义最近，且这些键在 CodeMirror 里已有实现。 */
@@ -2423,19 +2816,29 @@ function initCM() {
 }
 
 function draftKey(name) { return 'kb-draft:page:' + (name || '').toLowerCase(); }
-let draftTimer = null;
-function draftSave() {
-  clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
+/* 草稿定时器按**页面名**分开：分屏两栏各写一份草稿，共用一个 timer
+ * 会互相踩（后订的取消前订的，先改的那一栏草稿就丢了）。
+ *
+ * 另外这里原先有一句 `const who = who || state.current` —— 参数名与
+ * 内部 const 同名，内部那行是**自我引用**（TDZ ReferenceError），
+ * 又被 try/catch 静默吞掉，等于草稿一次都没存过。分屏把这个问题
+ * 放大了（两栏都调 draftSave），顺手一起修。 */
+const draftTimers = Object.create(null);
+function draftSave(who, src) {
+  const key = who || state.current;
+  const inst = src || cm;
+  if (!inst) return;
+  clearTimeout(draftTimers[key]);
+  draftTimers[key] = setTimeout(() => {
     try {
-      localStorage.setItem(draftKey(state.current), JSON.stringify({
-        name: state.current, content: cm.getValue(), ts: Date.now(),
+      localStorage.setItem(draftKey(key), JSON.stringify({
+        name: key, content: inst.getValue(), ts: Date.now(),
       }));
     } catch (e) {}
   }, 1200);
 }
-function draftClear() {
-  try { localStorage.removeItem(draftKey(state.current)); } catch (e) {}
+function draftClear(who) {
+  try { localStorage.removeItem(draftKey(who || state.current)); } catch (e) {}
 }
 function draftCheck(name, content) {
   try {
@@ -2448,17 +2851,28 @@ function draftCheck(name, content) {
 
 function openEditor(name, content, token, isJournal) {
   state.editing = true;
+  /* 进编辑器（可能是从阅读态打开另一页）时先把上一次的分屏收掉：
+   * 不然 1 号窗口会留着**上一页**的内容，看起来像串页。 */
+  if (isSplit()) dropSplit(true);
   state.current = name || '';
-  editorDirty = false;
-  enterView('editor');
   const c = initCM();
-  $('ed-name').textContent = name ? name : '(新页面)';
-  $('ed-hint').textContent = isJournal ? '日记' : (name ? '' : '输入页面名后 :w 保存');
+  const p = panes[act];
+  p.name = name || '';
+  p.dirty = false;
+  setDirty(false, p);
+  enterView('editor');
+  setPaneName(p);
+  setPaneHint(isJournal ? '日记' : (name ? '' : '输入页面名后 :w 保存'));
 
   const load = (text) => {
     c.setValue(text || '');
     c.clearHistory();
-    editorDirty = false;
+    /* setValue 会推进 generation，必须 markClean 才能让 isClean() 说干净。
+     * 注意：同文档分屏时**不能** clearHistory（会清掉共享撤销历史）。 */
+    try { c.markClean(); } catch (e) {}
+    p.dirty = false;
+    setDirty(false, p);
+    setPaneName(p);
     setStatusName(name, false);
     STATUS.words.textContent = (text || '').length + ' 字';
     setTimeout(() => { c.refresh(); c.focus(); }, 20);
@@ -2515,7 +2929,28 @@ function togglePreview() {
   const ed = $('editor');
   ed.classList.toggle('preview-on');
   if (ed.classList.contains('preview-on')) updatePreview();
-  else setTimeout(() => cm && cm.refresh(), 30);
+  else setTimeout(() => panes.forEach(p => { try { p.cm.refresh(); } catch (e) {} }), 30);
+  return true;
+}
+
+/* 存所有窗口（vim 的 :wa）。同文档的假分屏只存一次 —— 否则会写两遍
+ * 一样的正文，白白多一条版本快照。 */
+async function saveAllPanes() {
+  if (!isSplit()) return saveEditor();
+  const seen = new Set();
+  const todo = [];
+  for (const p of panes) {
+    const key = p.linked ? 'doc:' + panes[0].i : 'name:' + (p.name || '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    todo.push(p);
+  }
+  const prev = act;
+  for (const p of todo) {
+    if (p.i !== act) setActivePane(p.i);
+    try { await saveEditor(); } catch (e) { /* saveEditor 已经 toast 过 */ }
+  }
+  if (prev !== act) setActivePane(prev);
   return true;
 }
 
@@ -2546,7 +2981,18 @@ async function saveEditor() {
       } else throw e;
     }
     invalidateCache();
-    editorDirty = false;
+    /* markClean 记下「保存时的代数」。只给**同一个文档**的窗口标干净：
+     * 两个不同页面分屏时，存左边不能把右边也标干净 —— 那样 :q 会放行，
+     * 右栏的改动就静默没了（甘特拖拽那次的同一类错误）。
+     * 同文档的两个窗口共享 generation，所以它们会一起变干净，这是对的。 */
+    panes.forEach(p => {
+      const same = sameDoc(p.cm, cm) ||
+        (p.name || '').toLowerCase() === String(name || '').toLowerCase();
+      if (same) {
+        try { p.cm.markClean(); } catch (e) {}
+        p.dirty = false;
+      }
+    });
     setStatusName(name, false);
     draftClear();
     toast('已保存 ' + name);
@@ -2558,11 +3004,14 @@ async function saveEditor() {
 }
 
 function closeEditor() {
-  if (editorDirty) {
+  if (dirtyAny()) {
     toast('有未保存改动，:w 保存 / :q! 丢弃', 'warn');
     return;
   }
   state.editing = false;
+  /* 退出编辑态时把分屏一起收掉：留着两栏但已经不在编辑态，
+   * 再进来会看到一块没人管的编辑器。脏窗口在上面已经被拦下了。 */
+  if (isSplit()) dropSplit(true);
   _taskPageResolved = _taskPageResolved;
   const name = state.current;
   if (name) navigate('page', name);
@@ -2971,6 +3420,9 @@ const BASE_COMMANDS = [
   ['j [范围]', '合并行'],
   ['y [范围]', '复制行到寄存器'],
   ['pu [x]', '把寄存器贴到当前行下方'],
+  ['vsplit [页面]', '竖分屏（不带参数 = 同一个文件两个窗口）'],
+  ['split [页面]', '横分屏'],
+  ['close', '关掉另一栏分屏'],
   ['versions', '版本历史'],
   ['preview', '切换预览'],
   ['all', '所有页面'],
@@ -3083,11 +3535,12 @@ function runCommand(name, args) {
      * 之前这里直接 toast「不在编辑状态」，等于 q 键半残。 */
     case 'q': case 'quit': return state.editing ? closeEditor() : closeCurrentBuffer();
     case 'q!': case 'qall':
-      state.editing = false; editorDirty = false; return navigate('page', state.current || '');
+      state.editing = false; clearDirtyAll(); if (isSplit()) dropSplit(true);
+      return navigate('page', state.current || '');
     case 'wq': return state.editing ? saveEditor().then(closeEditor) : toast('不在编辑状态');
     case 'x':
       if (!state.editing) return toast('不在编辑状态');
-      return editorDirty ? saveEditor().then(closeEditor) : closeEditor();
+      return dirtyAny() ? saveEditor().then(closeEditor) : closeEditor();
     case 'e': case 'edit':
       if (!arg) return state.current ? openEditor(state.current, null, ++navToken) : toast('需要页面名');
       return openEditor(arg, null, ++navToken);
@@ -3130,7 +3583,16 @@ function runCommand(name, args) {
     case 'buffers':
       toast('缓冲 ' + state.buffers.length + ' 个：' + (state.buffers.join(' · ') || '(空)'));
       return;
-    case 'only': return closeOtherBuffers();
+    case 'only': return isSplit() ? closePane() : closeOtherBuffers();
+    /* 分屏命令在 runCommand 这一侧也要有 —— `:` 有两套入口：
+     *   编辑器里  → CodeMirror 的 vim 对话框 → defineEx（:vsplit 已注册）
+     *   焦点不在编辑器 → 本应用 #cmdline → runCommand
+     * 只注册 defineEx 的那一半，实测「编辑器里能用、点到正文就报
+     * 未知命令 :vsplit」。两条入口必须同时认同一批命令。 */
+    case 'vsplit': case 'vs': return openSplit(arg, 'v');
+    case 'split': case 'sp': return openSplit(arg, 'h');
+    case 'close': case 'clo': return closePane();
+    case 'unonly': return closePane();
     case 'noh': {
       if (cm) { cm.setOption('highlightSelectionMatches', null); }
       toast('已清除搜索高亮');
@@ -3174,7 +3636,7 @@ function restoreDraft() {
     const d = JSON.parse(localStorage.getItem(draftKey(state.current)) || 'null');
     if (!d) return toast('没有草稿');
     cm.setValue(d.content);
-    editorDirty = true;
+    setDirty(true);
     setStatusName(state.current, true);
     toast('已恢复草稿');
   } catch (e) { toast('草稿损坏', 'error'); }
@@ -3228,6 +3690,23 @@ const BASE_LEADER_SPEC = [
   { lhs: 'bo', desc: '关闭其他缓冲', run: () => closeOtherBuffers() },
   { lhs: 'ba', desc: '关闭全部缓冲', run: () => closeAllBuffers() },
 
+  /* w — 窗口（分屏）
+   *
+   * 对齐 LazyVim：`<leader>w` 是 windows 组（它内部 proxy 到 <c-w>）。
+   * 浏览器里 Ctrl-w 是关标签页、拦不住，所以这里给显式键位，
+   * 语义与 <c-w>w / <c-w>v / <c-w>s / <c-w>c / <c-w>o 一一对应。
+   *
+   * 原来 `space w` 是「保存」，现在让给窗口组（LazyVim 里 space w
+   * 本来就是窗口组，保存走 :w / Ctrl+S）；为了不让「少了一个一键保存」
+   * 变成体验退化，保存另挂 `space W`。 */
+  { lhs: 'w', group: '窗口' },
+  { lhs: 'ww', desc: '跳到另一窗口（<C-w>w）', run: () => nextPane() },
+  { lhs: 'wv', desc: '竖分屏 :vsplit', run: () => openSplit('', 'v') },
+  { lhs: 'ws', desc: '横分屏 :split', run: () => openSplit('', 'h') },
+  { lhs: 'wc', desc: '关掉这一栏 :close', run: () => closePane() },
+  { lhs: 'wo', desc: '只留当前窗口 :only', run: () => closePane() },
+  { lhs: 'wn', desc: '两栏看同一个文件', run: () => (isSplit() ? toast('已经分屏了') : openSplit('', splitDir)) },
+
   /* u — 界面开关 */
   { lhs: 'uc', desc: '切配色 (:colorscheme)', run: () => toggleTheme() },
   { lhs: 'un', desc: '切换行号', run: () => toggleLineNumbers() },
@@ -3268,7 +3747,8 @@ const BASE_LEADER_SPEC = [
   { lhs: 'h', desc: '快捷键帮助', run: () => openHelp() },
   { lhs: 'n', desc: '新建页面', run: () => openEditor('', '', ++navToken) },
   { lhs: 'e', desc: '编辑当前页', run: () => state.current ? openEditor(state.current, null, ++navToken) : toast('没有当前页面') },
-  { lhs: 'w', desc: '保存', run: () => state.editing ? saveEditor() : toast('不在编辑状态') },
+  /* `space W`（大写）= 保存。space w 让给了窗口组，见上面 w 组说明。 */
+  { lhs: 'W', desc: '保存 (:w)', run: () => state.editing ? saveEditor() : toast('不在编辑状态') },
   { lhs: 'p', desc: '切换预览', run: () => state.editing ? togglePreview() : toast('不在编辑状态') },
   { lhs: 'v', desc: '版本历史', run: () => openVersions() },
   { lhs: 'r', desc: '重命名当前页', run: () => pickRename() },
@@ -3578,6 +4058,10 @@ function openHelp() {
       ['u / Ctrl+R', '撤销 / 重做'],
       ['gg / G / 0 / $', '跳文件头尾 / 行首尾'],
       [']b / [b', '下一个 / 上一个缓冲（vim 惯例）'],
+      [':vsplit [页面]  :vs', '竖分屏；不带参数 = 同一个文件两个窗口'],
+      [':split [页面]  :sp', '横分屏'],
+      [':close  :clo / :only', '关掉一栏 / 只留当前窗口'],
+      ['space w w/v/s/c/o', '窗口组（浏览器拦不住的控制键，语义同 <C-w> 系列）'],
     ]) +
     sec('浏览（非编辑器）', [
       ['j / k  ↓ / ↑', '上下滚动'],
@@ -4066,9 +4550,10 @@ function setInputMode(m) {
 /* 冻结编辑器在 vim/insert 之间切换：touch 模式默认进插入，能直接打字 */
 function setEditorVim(enabled) {
   if (!cm) return;
-  const cur = cm.getOption('keyMap');
   const want = enabled ? 'vim' : 'default';
-  if (cur !== want) cm.setOption('keyMap', want);
+  panes.forEach(p => {
+    try { if (p.cm.getOption('keyMap') !== want) p.cm.setOption('keyMap', want); } catch (e) {}
+  });
   // 关掉 vim 时状态栏不该继续显示 NORMAL（手机上会误导）
   if (!enabled) setMode('insert');
   else setMode('normal');
@@ -5023,6 +5508,12 @@ Object.assign(window, {
  * （cm 在 bridge 执行时还是 null），之后编辑器建好也拿不到。 */
 Object.defineProperties(window, {
   cm: { get() { return cm; }, configurable: true },
+  panes: { get() { return panes; }, configurable: true },
+  actPane: { get() { return act; }, configurable: true },
+  /* 不要在这里再定义 dirtyAny / dirty / setDirty —— 它们是本脚本顶层的
+   * 函数声明，浏览器已经把它们装成 window 上的**不可重定义**属性，
+   * 再 defineProperty 一次直接抛 TypeError（整页脚本挂掉，编辑器都起不来）。 */
+
   state: { get() { return state; }, configurable: true },
   _cache: { get() { return _cache; }, configurable: true },
 });
@@ -5076,7 +5567,9 @@ Object.defineProperties(window, {
   recordJump(r.target, r.arg);
   dispatch(r.target, r.arg);
 
-  window.addEventListener('resize', () => { if (cm) cm.refresh(); });
+  window.addEventListener('resize', () => {
+    panes.forEach(p => { try { p.cm.refresh(); } catch (e) {} });
+  });
 
   // 离线提示
   window.addEventListener('unhandledrejection', (e) => {
@@ -5095,8 +5588,8 @@ Object.defineProperties(window, {
 
   // beforeunload 草稿
   window.addEventListener('beforeunload', (e) => {
-    if (state.editing && editorDirty) {
-      draftSave();
+    if (state.editing && dirtyAny()) {
+      panes.forEach(p => draftSave(p.name, p.cm));
     }
   });
 })();

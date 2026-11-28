@@ -30,8 +30,8 @@ kb/
 ├── import_logseq.py     # 从 Logseq 文件版导入
 ├── tests/               # 单元测试 + 前端 e2e（Playwright，真浏览器跑 vim 键位）
 ├── scripts/             # 运维脚本（时区修复、reindex）
-├── templates/index.html # 页面外壳：设计 token(CSS) + DOM 骨架 + vendor 加载（954 行）
-├── static/app.js        # 全部应用逻辑：路由/状态/渲染/编辑器/vim 层（4895 行）
+├── templates/index.html # 页面外壳：设计 token(CSS) + DOM 骨架 + vendor 加载（987 行）
+├── static/app.js        # 全部应用逻辑：路由/状态/渲染/编辑器/vim 层/窗口（5595 行）
 ├── static/plugin.js     # 插件内核（lazy.nvim 模型：spec 登记 + lazy 触发）
 ├── static/panel.js      # 面板容器（overlay / dock / full 三种模式）
 ├── static/plugins/      # 8 个插件（sidebar/gantt/hint/toc/health/saved-search/manager/autosave-hint）
@@ -98,6 +98,11 @@ CREATE VIRTUAL TABLE pages_fts USING fts5(
 
 - CodeMirror 5 + dracula/default 主题（随深浅主题切换）
 - 实时预览（markdown-it 渲染）
+- **分屏（vim 的 window）**：`:vsplit` / `:split` 开第二栏，
+  `Ctrl-w` `w/v/s/c` 切窗/开窗/关窗（同 vim 语义；LazyVim 用户也可用
+  `space w` 组，`space W` 是保存）。不带参数的 `:vsplit` 是**同一个文件两个窗口**
+  （CodeMirror `linkedDoc`：共享内容与撤销历史，光标/滚动各自独立）；
+  `:vsplit 另一页` 是两页并排对照，各有各的文档，`:wa` 一起存
 - **同步滚动**：编辑器与预览区百分比同步（可关闭）
 - **拖拽分界线**：中间 6px 分界线可拖拽调整左右比例（20%-80%）
 - 斜杠命令（`/` 触发：标题、列表、代码块等）

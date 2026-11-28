@@ -365,7 +365,7 @@ document 上还有一个顶层 keydown listener 也在处理 leader。同一个�
 space 开 which-key   首页 ✓  /page/KB ✓  /all 筛选框（不改输入）✓  编辑器 normal ✓
 which-key 下钻       space g → 4 行「跳转」 → d 执行 → 浏览器跳到首页 ✓
 space e → space p    预览 on → 再按 off ✓（用户报的那条链路）
-space w / space h    保存 ✓ / 帮助浮层 ✓
+space w / space h    窗口组（2026-11-29 起 space w 是分屏窗口组）/ 帮助浮层 ✓
 insert 模式 space    仍是空格，不抢 ✓        visual 模式 ✓
 输入框 space         仍是空格 ✓（设置页实测 'a b'）
 [[ 自动弹            '[[' → 40 候选；再打「树」→ 9 候选（全是树莓系列）✓

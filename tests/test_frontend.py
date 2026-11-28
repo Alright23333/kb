@@ -2973,5 +2973,329 @@ class TestTodoPageJumpToEdit(Base):
                          '缓冲区不是任务页原文: %r' % (st['value'],))
 
 
+# ══════════════════════════════════════════════════════════
+# 30. 分屏（:vsplit / :split / <C-w>）
+#
+# 用户原话：「加分屏，不添加按钮而是绑定快捷键，类似文件管理器分屏是 F3」。
+# 文件管理器分屏看的是**两个不同的目录**，所以这里必须支持两个不同页面，
+# 而不只是「同一页看两处」的假分屏。
+# ══════════════════════════════════════════════════════════
+
+class TestEditorSplit(Base):
+    PAGE = '__e2e-split-a'
+    PAGE2 = '__e2e-split-b'
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(1200)
+        self.api('POST', '/pages', {'name': self.PAGE,
+                                    'content': 'alpha one\nbeta two\ngamma three\ndelta four'})
+        self.api('POST', '/pages', {'name': self.PAGE2,
+                                    'content': 'second A\nsecond B'})
+
+    def tearDown(self):
+        try:
+            for n in (self.PAGE, self.PAGE2):
+                self.api('DELETE', '/pages/' + n)
+                self.api('DELETE', '/pages/' + n + '/versions')
+        except Exception:
+            pass
+        super().tearDown()
+
+    # ── 工具 ────────────────────────────────────────────────
+    def api(self, method, path, body=None):
+        js = """async ([method, path, body]) => {
+          const opts = {method, headers: {'Content-Type': 'application/json'}};
+          if (body) opts.body = JSON.stringify(body);
+          const r = await fetch(window.__KB_BASE__ + '/api' + path, opts);
+          return {status: r.status, text: (await r.text()).slice(0, 200)};
+        }"""
+        return self.page.evaluate(js, [method, path, body])
+
+    def api_json(self, path):
+        js = """async (path) => {
+          const r = await fetch(window.__KB_BASE__ + '/api' + path);
+          return r.ok ? await r.json() : null;
+        }"""
+        return self.page.evaluate(js, path)
+
+    def open_editor(self, name=None):
+        self.page.goto(URL + '/edit/' + (name or self.PAGE), wait_until='networkidle')
+        self.page.wait_for_timeout(2600)
+
+    def ex(self, cmd, wait=900):
+        self.page.evaluate('() => window.cm && window.cm.focus()')
+        self.page.wait_for_timeout(120)
+        self.page.keyboard.press(':')
+        self.page.wait_for_timeout(280)
+        self.page.keyboard.type(cmd)
+        self.page.keyboard.press('Enter')
+        self.page.wait_for_timeout(wait)
+
+    def split_state(self):
+        """分屏的客观状态：窗口数、当前窗口、两栏各自的尺寸与内容。"""
+        return self.page.evaluate("""() => {
+          const ps = window.panes || [];
+          const rect = (cm) => {
+            const b = cm.getWrapperElement().getBoundingClientRect();
+            return [Math.round(b.width), Math.round(b.height)];
+          };
+          return {
+            n: ps.length,
+            act: window.actPane,
+            names: ps.map(p => p.name),
+            linked: ps.length > 1 ? !!ps[1].linked : null,
+            values: ps.map(p => p.cm.getValue()),
+            sizes: ps.map(p => rect(p.cm)),
+            wrapClass: document.getElementById('ed-wrap').className,
+            pane1Hidden: document.getElementById('ed-pane-1').hidden,
+            visible: ps.map(p => !!p.cm.getWrapperElement().offsetParent),
+            editing: !!window.state.editing,
+            toast: (document.getElementById('toast').innerText || '').trim(),
+          };
+        }""")
+
+    # ── 1. 开窗 ──────────────────────────────────────────────
+    def test_vsplit_opens_two_real_windows(self):
+        """:vsplit 之后必须是**两块真的编辑器**，不是一条装饰边框。
+
+        判据：两栏都有非零宽高、都在视口里可见、内容一致（同一个文件）。
+        """
+        self.open_editor()
+        before = self.split_state()
+        self.assertEqual(before['n'], 1, '起始就应该是单栏')
+        self.ex('vsplit')
+        st = self.split_state()
+        self.assertEqual(st['n'], 2, ':vsplit 没开第二个窗口')
+        self.assertTrue(st['editing'], '开分屏后不该退出编辑态')
+        self.assertFalse(st['pane1Hidden'], '第二个窗口容器还是 hidden')
+        self.assertIn('split-v', st['wrapClass'], '没切成左右分栏布局')
+        for i, (w, h) in enumerate(st['sizes']):
+            self.assertTrue(w > 200 and h > 200,
+                            '第 %d 栏尺寸异常 %s（分屏没真正占位）' % (i, (w, h)))
+            self.assertTrue(st['visible'][i], '第 %d 栏不可见' % i)
+        self.assertEqual(st['values'][0], st['values'][1],
+                         '默认 :vsplit 应该是同一个文件两个窗口')
+        self.assertTrue(st['linked'], '同一文件分屏应该走 linkedDoc（共享撤销历史）')
+        self.assertIn('分屏', st['toast'])
+
+    def test_vsplit_same_file_shares_edits_and_undo(self):
+        """同文件分屏：一栏改，另一栏立刻看到；undo 也能穿过分屏期间的编辑。"""
+        self.open_editor()
+        self.ex('vsplit')
+        # 在 1 号窗口把 beta 那行改掉
+        self.page.evaluate('() => { const c = window.panes[1].cm;'
+                           ' c.focus(); c.setCursor({line: 1, ch: 0}); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.type('i')
+        self.page.keyboard.type('EDITED-')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(500)
+        line0 = self.page.evaluate('() => window.panes[0].cm.getLine(1)')
+        line1 = self.page.evaluate('() => window.panes[1].cm.getLine(1)')
+        self.assertEqual(line0, 'EDITED-beta two',
+                         '0 号窗口没跟着变，等于两个窗口不是同一个文件')
+        self.assertEqual(line1, 'EDITED-beta two')
+        # 在 0 号窗口 undo，1 号也应该回到原文
+        self.page.evaluate('() => window.panes[0].cm.undo()')
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate('() => window.panes[1].cm.getLine(1)'),
+                         'beta two', 'undo 没穿过分屏（撤销历史没共享）')
+
+    def test_vsplit_other_page_shows_its_own_content(self):
+        """`:vsplit <另一页>` = 文件管理器式两栏对照，两栏内容各是各的。"""
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        st = self.split_state()
+        self.assertEqual(st['n'], 2)
+        self.assertEqual([n.lower() for n in st['names']],
+                         [self.PAGE.lower(), self.PAGE2.lower()],
+                         '两栏的页面名不对: %r' % (st['names'],))
+        self.assertFalse(st['linked'], '两个不同页面不该共享文档')
+        self.assertEqual(st['values'][0].split('\n')[0], 'alpha one')
+        self.assertEqual(st['values'][1].split('\n')[0], 'second A',
+                         '第二栏没加载它自己的页面内容')
+        # 改第二栏，第一栏不该被带着改
+        self.page.evaluate('() => { const c = window.panes[1].cm;'
+                           ' c.focus(); c.setCursor({line: 0, ch: 0}); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.type('i')
+        self.page.keyboard.type('ZZ-')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate('() => window.panes[0].cm.getLine(0)'),
+                         'alpha one', '两个不同页面被串改了')
+
+    # ── 2. 切窗口 ────────────────────────────────────────────
+    def test_ctrl_w_w_switches_active_window_and_focus(self):
+        """<C-w>w 必须**真的**换焦点，不能只换个边框颜色。
+
+        判据：act 变了 + document.activeElement 在另一块编辑器的输入域里。
+        """
+        self.open_editor()
+        self.ex('vsplit')
+        self.assertEqual(self.split_state()['act'], 1, '新开的窗口应该是当前窗口')
+        self.page.evaluate('() => window.panes[1].cm.focus()')
+        self.page.wait_for_timeout(150)
+        self.key('Control+w')
+        self.page.wait_for_timeout(200)
+        self.key('w')
+        self.page.wait_for_timeout(500)
+        st = self.split_state()
+        self.assertEqual(st['act'], 0, '<C-w>w 没切到另一栏')
+        focused = self.page.evaluate(
+            '() => document.activeElement === window.panes[0].cm.getInputField()')
+        self.assertTrue(focused, '<C-w>w 之后焦点还在原来那一栏')
+
+    def test_click_on_other_pane_switches_active(self):
+        """鼠标点另一栏也要切窗口（vim 里点窗口就是切窗口）。"""
+        self.open_editor()
+        self.ex('vsplit')
+        self.page.evaluate("""() => window.panes[0].cm.getWrapperElement()
+            .dispatchEvent(new MouseEvent('mousedown', {bubbles: true}))""")
+        self.page.wait_for_timeout(400)
+        st = self.split_state()
+        self.assertEqual(st['act'], 0, '点了 0 号窗口但当前窗口没变')
+        self.assertEqual(
+            self.page.evaluate('() => document.getElementById("sl-name").textContent'),
+            self.PAGE, '状态栏名字没跟着切')
+
+    # ── 3. 关窗 ──────────────────────────────────────────────
+    def test_close_refuses_when_other_pane_dirty_then_bang_force_closes(self):
+        """另一栏有未保存改动时 :close 必须拦（并且告诉用户怎么办），:close! 才丢。"""
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        self.page.evaluate('() => { const c = window.panes[1].cm;'
+                           ' c.focus(); c.setCursor({line: 0, ch: 0}); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.type('i')
+        self.page.keyboard.type('X')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(400)
+        self.ex('close')
+        st = self.split_state()
+        self.assertEqual(st['n'], 2, ':close 在有脏改动时也把窗口关了（会静默丢改动）')
+        self.assertIn('未保存', st['toast'])
+        # :close! 才真的关
+        self.ex('close!')
+        st = self.split_state()
+        self.assertEqual(st['n'], 1, ':close! 没关掉')
+        self.assertTrue(st['pane1Hidden'], '关窗后容器还占着位置')
+        self.assertNotIn('split', st['wrapClass'], '关窗后布局没退回单栏')
+
+    # ── 4. 保存 ──────────────────────────────────────────────
+    def test_wa_saves_both_pages_to_disk(self):
+        """:wa 在两个不同页面的分屏里必须**两面都存**，而且是真写到磁盘。"""
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        self.page.evaluate('() => { const c = window.panes[0].cm;'
+                           ' c.focus(); c.setCursor({line: 0, ch: 0}); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.type('i')
+        self.page.keyboard.type('AAA-')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(300)
+        self.page.evaluate('() => { const c = window.panes[1].cm;'
+                           ' c.focus(); c.setCursor({line: 0, ch: 0}); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.type('i')
+        self.page.keyboard.type('BBB-')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(300)
+        self.ex('wa', wait=2500)
+        a = self.api_json('/pages/' + self.PAGE)
+        b = self.api_json('/pages/' + self.PAGE2)
+        self.assertEqual(a['content'].split('\n')[0], 'AAA-alpha one',
+                         ':wa 没存第一栏')
+        self.assertEqual(b['content'].split('\n')[0], 'BBB-second A',
+                         ':wa 没存第二栏')
+        st = self.split_state()
+        self.assertEqual(st['n'], 2, ':wa 之后窗口不该消失')
+
+    # ── 5. 布局 ──────────────────────────────────────────────
+    def test_split_is_horizontal(self):
+        """:split 是上下两栏（高度各占一半），宽度还是满的。"""
+        self.open_editor()
+        self.ex('split')
+        st = self.split_state()
+        self.assertEqual(st['n'], 2, ':split 没开窗口')
+        self.assertIn('split-h', st['wrapClass'], ':split 没切成上下布局')
+        (w0, h0), (w1, h1) = st['sizes']
+        self.assertTrue(w0 > 600 and w1 > 600, '上下分屏宽度应该还是整宽: %s' % (st['sizes'],))
+        self.assertTrue(h0 > 100 and h1 > 100, '上下两栏高度太小: %s' % (st['sizes'],))
+
+    # ── 6. leader ────────────────────────────────────────────
+    def test_leader_w_group_and_opens_split(self):
+        """LazyVim 里 space w 是窗口组；这里必须同语义（不是「保存」）。
+
+        「保存」被让到 space W —— 少一个一键保存就等于体验退化，
+        所以顺便断言那个键还在。
+        """
+        self.open_editor()
+        self.blur()
+        rows = self.which_key('w')
+        keys = {r['k']: r['label'] for r in rows}
+        self.assertIn('v', keys, 'space w 之后没有 v（竖分屏）')
+        self.assertIn('s', keys, 'space w 之后没有 s（横分屏）')
+        self.assertIn('w', keys, 'space w 之后没有 w（切窗口）')
+        self.assertIn('c', keys, 'space w 之后没有 c（关窗）')
+        self.assertIn('分屏', keys['v'], 'space w v 的描述不像分屏: %r' % keys['v'])
+        self.key('Escape')
+        self.page.wait_for_timeout(300)
+        # space w v 真的开分屏
+        self.blur()
+        self.key(' ')
+        self.page.wait_for_timeout(300)
+        self.key('w')
+        self.page.wait_for_timeout(300)
+        self.key('v')
+        self.page.wait_for_timeout(900)
+        self.assertEqual(self.split_state()['n'], 2, 'space w v 没开分屏')
+        # 保存键挪到 space W 之后仍然在
+        rows2 = self.which_key()
+        top = {r['k']: r['label'] for r in rows2}
+        self.assertIn('W', top, 'space W（保存）没了 —— 保存键不该消失')
+        self.assertIn('保存', top['W'])
+
+    # ── 7. 退出 ──────────────────────────────────────────────
+    def test_qbang_exits_and_drops_split(self):
+        """:q! 在分屏 + 两栏都脏时应该直接退出编辑态并收掉分屏。"""
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        for i in (0, 1):
+            self.page.evaluate(
+                '() => { const c = window.panes[%d].cm; c.focus();'
+                ' c.setCursor({line: 0, ch: 0}); }' % i)
+            self.page.wait_for_timeout(200)
+            self.page.keyboard.type('i')
+            self.page.keyboard.type('Q')
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(300)
+        self.ex('q')
+        st = self.split_state()
+        self.assertTrue(st['editing'], '两栏都脏时 :q 不该放行')
+        self.ex('q!', wait=1600)
+        st = self.split_state()
+        self.assertFalse(st['editing'], ':q! 没退出编辑态')
+        self.assertEqual(st['n'], 1, ':q! 之后分屏没被收掉')
+
+    # ── 8. 不串页 ────────────────────────────────────────────
+    def test_reopen_editor_after_split_has_no_stale_pane(self):
+        """退出再进编辑态，不能把上一次分屏的**另一页**留在 1 号窗口里。"""
+        self.open_editor()
+        self.ex('vsplit ' + self.PAGE2, wait=1600)
+        self.ex('q')
+        st = self.split_state()
+        self.assertFalse(st['editing'])
+        # 再进另一页的编辑态
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2600)
+        st = self.split_state()
+        self.assertEqual(st['n'], 1, '重新进编辑态还留着旧分屏')
+        self.assertEqual(st['values'][0].split('\n')[0], 'alpha one',
+                         '编辑器里不是刚打开的页面')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -551,6 +551,79 @@ AND p.id IN (SELECT source_id FROM refs WHERE kind='tag' AND lower(target_name)=
 话术也要统一：私有页与不存在页都返回 `Page 'x' not found`，
 否则这一端点就成了存在性探测接口。
 
+### 41. 编辑器的「单例」思维：加第二个窗口必然漏三处
+
+分屏（2026-11-29）把编辑器从「一个全局 `cm`」改成 `panes[]` + 当前窗口镜像
+（`cm` / `state.current` / `p.dirty` 都指 `panes[act]`）。改之前
+`cm.xxx` 出现 100 多次、状态读写近 20 处，集中在一个文件里的单例写法
+看着省事，加第二个实例时暴露四类漏洞，每类都实测过：
+
+| 漏在哪 | 症状 | 正确做法 |
+|---|---|---|
+| 初始化监听写在 `initCM` 里 | 第二栏没有字数统计、vim 模式显示、草稿、输入法透传 | 抽成 `wirePane(p)`，任何新建实例都走它 |
+| 脏标记是一个全局布尔 | 在一栏改字，另一栏也算脏，`:q` 白拦 | 用 CodeMirror 自己的 `isClean()` / `markClean()`（= vim 的修改代数），`undo` 回到保存点就干净了 |
+| `setOption` 只作用于 `cm` | `space u n` 切行号，只有一半跟着变，看着像两个软件 | 遍历 `panes` 一起设 |
+| `:` 有两条入口 | 编辑器里 `:vsplit` 能用、点到正文就报未知命令 | `defineEx`（vim 对话框）与 `runCommand`（应用 `#cmdline`）**两边都要注册** |
+
+### 42. `setValue(x.getValue())` 在 linkedDoc 上等于「自己抄自己」
+
+同文件分屏用 `getDoc().linkedDoc({sharedHist:true})` + `swapDoc()`。
+换完文档顺手 `setValue(d.getValue())` 看似无害，实际是「把同一份内容清空
+再抄回去」：发一次 change、把刚开的窗口标脏，紧接着 `:close` 就被拦。
+
+同理，`cleanGeneration` 挂在**各自的 Doc 实例**上（`linkedDoc` 造的是新 Doc），
+所以「同一文档」的正确判据是 `a.getDoc().history === b.getDoc().history`，
+不是 `a.getDoc() === b.getDoc()`。判错方向就会「一栏 undo 回去了、另一栏仍算脏」。
+
+### 43. 浏览器吞不掉 Ctrl-w，但 CodeMirror 会
+
+`<C-w>` 在浏览器里是「关闭标签页」，但**只在这页没拦 keydown 时**才生效。
+CodeMirror 的 vim 在 normal 模式把 `<C-w>` 注册成 **idle**（源码注释
+`ignore C-w in normal mode`），它会 `preventDefault`，于是标签页不会关，
+`<C-w>w` 之类的后续键却永远走不到（被那条 idle 吃掉）。
+
+要用 `<C-w>` 前缀必须先 `CodeMirror.Vim.unmap('<C-w>', 'normal')`，
+再 `mapCommand('<C-w>w', 'action', ...)`。实测（探针 `probe_cw2` /
+`probe_cwmap`）：normal 模式下 keydown 的 `defaultPrevented` 是 `true`，
+标签页存活，映射生效。
+
+焦点不在编辑器（阅读态）时不要映射 —— 那里 `Ctrl-w` 就是关标签页。
+
+### 44. `draftSave` 的参数名被内部 `const` 遮住 = 草稿一次都没存
+
+```js
+function draftSave(who) {
+  setTimeout(() => { const who = who || state.current; ... });  // TDZ ReferenceError
+}
+```
+`const who = who || ...` 里右边的 `who` 指向**正在声明**的那个 `const`
+（TDZ），抛 `ReferenceError`，又被外层 `try/catch` 静默吞掉。
+结果是草稿功能完全失效，但没有任何报错、也没有任何可见症状 —— 直到
+分屏把 `draftSave` 的调用频率翻倍才被探针抓到。
+
+两处教训：① 参数名不要和内部声明同名；② `try/catch` 必须至少
+`console.warn`，否则「静默」的范围比你以为的大得多。
+
+分屏还要求草稿定时器**按页面名分开**：一个全局 `draftTimer` 会让后改的
+那一栏取消掉先改那一栏的防抖，先改的内容就永远不落盘。
+
+### 45. 分屏的「脏」是文档级的，不是窗口级的
+
+同一份文档的两个窗口共享 `history.generation`，但 `cleanGeneration`
+各自独立。于是「在一栏撤销回到保存点」只让那一栏变干净，另一栏仍算脏。
+正确做法是在 `change` 里判「变干净了」就广播 `markCleanAll()` ——
+语义上对齐 vim 的修改代数（同一 buffer 的所有窗口一起变干净）。
+
+反过来，**两个不同页面**分屏时，`:w` 存了左边绝不能把右边标干净 ——
+那样 `:q` 放行，右栏的改动静默消失（与甘特拖拽同一类错误：
+「用户以为存上了」）。
+
+### 46. `:wa` 在分屏里才第一次有区别
+
+单栏时 `:wa == :w`，所以历史上一直按 `:w` 实现。分屏两个不同页面时，
+`:wa` 的语义才真正生效（写所有窗口）。实现要点：按**文档**去重 ——
+同文件的两个窗口只存一次，否则会写两遍一样的正文、多一条版本快照。
+
 ## 待办与归档在哪
 
 **本仓库不再有 `todo.md`。** 它曾经是「待办 + 更新日志」的真本，2026-11-28 已归档到

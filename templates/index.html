@@ -386,12 +386,38 @@ body {
 #ed-bar .ed-hint { color: var(--faint); }
 #ed-bar .ed-actions { margin-left: auto; display: flex; gap: .5em; }
 #ed-wrap { flex: 1 1 auto; min-height: 0; display: flex; }
-#ed-wrap > .CodeMirror {
-  flex: 1 1 auto; height: auto; font-family: var(--mono); font-size: 13.5px;
+
+/* ── 窗口（分屏）─────────────────────────────────────────────
+   vim 里 window 是 buffer 的视口：同一个 buffer 可以开两个窗口看不同
+   位置（:vsplit 不带参数时的语义就是「同一个文件两个窗口」）。
+   这里每个窗口是一块 .ed-pane，各自持有一个 CodeMirror 实例；
+   两个实例可以是同一个文档（linkedDoc，共享撤销历史），
+   也可以是两个不同页面。
+   ──────────────────────────────────────────────────────────── */
+.ed-pane { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.ed-pane[hidden] { display: none; }
+#ed-wrap.split-v .ed-pane + .ed-pane { border-left: 1px solid var(--line); }
+#ed-wrap.split-h { flex-direction: column; }
+#ed-wrap.split-h .ed-pane + .ed-pane { border-top: 1px solid var(--line); }
+#ed-pane-bar {
+  display: flex; align-items: center; gap: .6em; flex: 0 0 auto;
+  padding: .2em .8em; font-size: 11.5px; color: var(--subtext0);
+  background: var(--bg-deep); border-bottom: 1px solid var(--line-soft);
+}
+#ed-pane-bar .pane-name { color: var(--fg); font-weight: 600; }
+.ed-pane .CodeMirror {
+  flex: 1 1 auto; height: auto; min-height: 0; font-family: var(--mono); font-size: 13.5px;
   line-height: 1.62; background: var(--bg); color: var(--fg);
 }
+/* 聚焦窗口的边框提示：nvim 靠 statusline 区分窗口，这里只有一条
+   statusline，所以用一条细边。不加粗、不变色太狠，避免干扰阅读。 */
+#editor.focus-1 #ed-pane-1 .CodeMirror { outline: 1px solid var(--accent); outline-offset: -1px; }
+#editor.focus-0 #ed-pane-0 .CodeMirror { outline: 1px solid var(--accent); outline-offset: -1px; }
+#editor:not(.split) .CodeMirror { outline: none; }
+#cm2host { flex: 1 1 auto; min-height: 0; display: flex; }
+#cm2host > .CodeMirror { flex: 1 1 0; }
 #preview { flex: 1 1 auto; overflow-y: auto; padding: 1.5em 2em; display: none; }
-#editor.preview-on #ed-wrap > .CodeMirror { display: none; }
+#editor.preview-on .ed-pane { display: none; }
 #editor.preview-on #preview { display: block; }
 
 .CodeMirror { background: var(--bg); }
@@ -791,7 +817,14 @@ body.touch-ui .sl-mode { cursor: pointer; }
       <button class="btn btn-sm primary" onclick="saveEditor()" title="保存 (:w / Ctrl+S)">写 (:w)</button>
     </div>
   </div>
-  <div id="ed-wrap"><textarea id="cm"></textarea><div id="preview"></div></div>
+  <div id="ed-wrap">
+    <div class="ed-pane" id="ed-pane-0"><textarea id="cm"></textarea></div>
+    <div class="ed-pane" id="ed-pane-1" hidden>
+      <div id="ed-pane-bar"><span class="pane-name" id="ed-name-1"></span><span id="ed-hint-1"></span></div>
+      <div id="cm2host"></div>
+    </div>
+    <div id="preview"></div>
+  </div>
 </div>
 
 <!-- ═══════════ statusline ═══════════ -->
