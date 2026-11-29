@@ -653,6 +653,28 @@ frappe-gantt 的 `on_date_change(task, newStart, newEnd)` 里后两个是
 `focus`（不是冒泡的 `focusin`，直接挂 input field 更准），
 进去就 `setActivePane`。任何新命令都不该再自己判断「我在几号窗口」。
 
+### 49. 「跟 vim 不一样」要靠 nvim 的实测值定案，不能靠感觉
+
+编辑器里那 12 条语义偏差没有一条是「逻辑显然错」。它们都是「和 nvim 不一样」，
+而光看代码分不出谁对：`dk` 在首行删掉了当前行、末行 `2dd` 删掉了上一行、
+`gg` 丢了原来的列、`dfx` 退化成删一个字符——每一条单看都像合理实现。
+
+唯一的判据是**差分实测**：同一组 `(初始文本, 起始行列, 按键序列)` 分别喂给
+真 nvim 和网页编辑器，比**全文 + 光标**。踩过的坑：
+
+- nvim 侧必须用 `feedkeys(keys, 'xt')`，`normal!` 会忽略多键序列和映射
+- `line(".")` / `col(".")` 是 1-based，减 1 才对得上 CodeMirror
+- nvim `:write` 会补一个尾部 `\n`，比较前要剥掉
+- 起点列要夹到行内：nvim 的 `cursor()` 会夹，CodeMirror 的 `setCursor` 不会
+- 比缩进只能比**级数**（nvim 侧设 `expandtab shiftwidth=2 tabstop=2`）
+
+矩阵现在 253 例（`tests/test_frontend.py` 的 `TestVimDiffAgainstNvim` 内嵌同一张表，
+有 nvim 才跑）。**改 `vim.js` 之后先跑差分矩阵，再跑 e2e。**
+
+两个**测试侧坑也会伪装成产品 bug**：Playwright 的 `press()` 只认按键名，
+`\x12` 之类别名要翻成 `Control+r`；用例之间不清「待决输入状态」，
+上一条停在 `d` / `f` / `r` 前缀会把下一条的按键吃掉（要先发两次 `Escape`）。
+
 ## 待办与归档在哪
 
 **本仓库不再有 `todo.md`。** 它曾经是「待办 + 更新日志」的真本，2026-11-28 已归档到

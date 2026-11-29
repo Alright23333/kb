@@ -1577,6 +1577,11 @@ function initVim$1(CodeMirror) {
               inputState.selectedCharacter;
         }
         motionArgs.repeat = repeat;
+        /* 记下「这次 motion 是给 operator 选范围，还是单纯移动光标」。
+         * 两者的合法列范围不同（见 moveByCharacters）：`x` 需要能到
+         * 「最后一个字符之后再一格」，而普通按 `l` 不能。inputState 在下面
+         * 立刻就被清空了，所以只能在这里记。 */
+        vim.kbOperatorPending = !!operator;
         clearInputState(cm);
         if (motion) {
           var motionResult = motions[motion](cm, origHead, motionArgs, vim, inputState);
@@ -1759,11 +1764,18 @@ function initVim$1(CodeMirror) {
         var line = getUserVisibleLines(cm).bottom - motionArgs.repeat +1;
         return new Pos(line, findFirstNonWhiteSpaceCharacter(cm.getLine(line)));
       },
-      expandToLine: function(_cm, head, motionArgs) {
+      expandToLine: function(cm, head, motionArgs) {
         // Expands forward to end of line, and then to next line if repeat is
         // >1. Does not handle backward motion!
-        var cur = head;
-        return new Pos(cur.line + motionArgs.repeat - 1, Infinity);
+        /* 目标行越界且夹回原地 = **失败的 motion**（vim 的规则）。
+         *   ['abc','def','ghi'] 光标在末行按 `2dd` → nvim 什么也不删
+         *   `3dd` 在第一行 → 全删（成功，落到边界）
+         * 原实现无条件往前数，于是末行按 2dd 会**删掉上面一行** ——
+         * 用户要删的是当前行和下一行，结果删了上一行：做错事比不做更糟。 */
+        var last = cm.lastLine();
+        var want = head.line + motionArgs.repeat - 1;
+        if (want > last && head.line >= last) return null;
+        return new Pos(Math.min(want, last), Infinity);
       },
       findNext: function(cm, _head, motionArgs) {
         var state = getSearchState(cm);
@@ -1914,10 +1926,20 @@ function initVim$1(CodeMirror) {
         }
         return best;
       },
-      moveByCharacters: function(_cm, head, motionArgs) {
+      moveByCharacters: function(cm, head, motionArgs, vim) {
         var cur = head;
         var repeat = motionArgs.repeat;
         var ch = motionArgs.forward ? cur.ch + repeat : cur.ch - repeat;
+        /* normal 模式的光标永远落在**字符上**：向右最多到最后一个字符
+         * （ch = len-1）。原实现不做限制，`$` 再按 `l`、或在行尾按 `l`
+         * 会把光标推到一个 CodeMirror 才有、vim 没有的位置 ch=len。
+         * 视觉模式相反：`v` 之后允许停在 ch=len（vim 里那代表「包含到行尾」，
+         * 所以 `vllld` 在 'abc' 上能整行删掉）。
+         * 向左到 ch<0 时 vim 会换行，这里保持「夹到 0」以免越界。 */
+        var len = lineLength(cm, cur.line);
+        var allowPast = vim.visualMode || vim.kbOperatorPending;
+        if (ch < 0) ch = 0;
+        else if (ch > len - 1) ch = allowPast ? len : Math.max(0, len - 1);
         return new Pos(cur.line, ch);
       },
       moveByLines: function(cm, head, motionArgs, vim) {
@@ -1949,12 +1971,32 @@ function initVim$1(CodeMirror) {
           line = posV.line;
           endCh = posV.ch;
         }
-        // Vim go to line begin or line end when cursor at first/last line and
-        // move to previous/next line is triggered.
-        if (line < first && cur.line == first){
-          return this.moveToStartOfLine(cm, head, motionArgs, vim);
-        } else if (line > last && cur.line == last){
-            return moveToEol(cm, head, motionArgs, vim, true);
+        /* 越界 = **失败的 motion**，不是「夹到边界」。
+         *
+         * nvim 实测（feedkeys 'xt'）：
+         *   首行按 k   → 什么也不发生（列也不动）
+         *   末行按 j   → 什么也不发生
+         *   首行按 dk  → 什么也不删（motion 失败 → 整个 operator 放弃）
+         *   末行按 dj  → 什么也不删
+         *   中间行按 5j（文件不够长）→ **算成功**，落到末行
+         *
+         * 原实现是「夹到边界」：首行 k 变成 moveToStartOfLine（光标跳到行首）、
+         * 末行 j 变成 moveToEol（跳到行尾），带 operator 时更糟 ——
+         * 首行按 dk 会**删掉当前这一行**（用户想删上面那行，结果删了手里这行）。
+         * 这正是「做了用户没要求的事」，属于最该避免的一类。
+         *
+         * 判据：目标行越界 **且夹到边界后仍在原位** → 一步都没走 → 返回 null
+         * （evalInput 拿到 null 就放弃整个 operator）；夹到边界后有位移 →
+         * 照 vim 的语义算成功，落在边界。 */
+        if (line < first || line > last) {
+          var clamped = Math.min(Math.max(line, first), last);
+          if (clamped === cur.line) {
+            return null;
+          }
+          line = clamped;
+          if (endCh > lineLength(cm, line)) {
+            endCh = lineLength(cm, line);
+          }
         }
         if (motionArgs.toFirstChar){
           endCh=findFirstNonWhiteSpaceCharacter(cm.getLine(line));
@@ -2041,8 +2083,12 @@ function initVim$1(CodeMirror) {
       moveToCharacter: function(cm, head, motionArgs) {
         var repeat = motionArgs.repeat;
         recordLastCharacterSearch(0, motionArgs);
+        /* 找不到目标字符 = **失败的 motion**。原来 `|| head` 兜底，于是
+         * `dfx`（行里没有 x）会退化成「删一个字符」：nvim 实测
+         * 'abcdef' 上 `dfx` 什么也不做，我们删掉了 'a'。
+         * 返回 null 让 evalInput 直接放弃整个 operator，这才是 vim 的语义。 */
         return moveToCharacter(cm, repeat, motionArgs.forward,
-            motionArgs.selectedCharacter) || head;
+            motionArgs.selectedCharacter);
       },
       moveToSymbol: function(cm, head, motionArgs) {
         var repeat = motionArgs.repeat;
@@ -2093,13 +2139,18 @@ function initVim$1(CodeMirror) {
       moveToStartOfLine: function(_cm, head) {
         return new Pos(head.line, 0);
       },
-      moveToLineOrEdgeOfDocument: function(cm, _head, motionArgs) {
+      moveToLineOrEdgeOfDocument: function(cm, head, motionArgs) {
         var lineNum = motionArgs.forward ? cm.lastLine() : cm.firstLine();
         if (motionArgs.repeatIsExplicit) {
           lineNum = motionArgs.repeat - cm.getOption('firstLineNumber');
         }
-        return new Pos(lineNum,
-                   findFirstNonWhiteSpaceCharacter(cm.getLine(lineNum)));
+        /* gg / G / Ngg 落到目标行的**原列**（vim 的 curswant），不是行首。
+         * nvim 实测（光标在 2:1）：gg → 1:1、G → 3:1、2G → 2:1。
+         * 原来一律 findFirstNonWhiteSpace，落到 0:0 —— 对缩进文档差别很大，
+         * 而且 `ggdG` 这类连招的落点也会跟着偏。 */
+        var wantCh = head ? head.ch : 0;
+        var len = lineLength(cm, lineNum);
+        return new Pos(lineNum, Math.max(0, Math.min(wantCh, Math.max(0, len - 1))));
       },
       moveToStartOfDisplayLine: function(cm) {
         cm.execCommand("goLineLeft");
@@ -2280,17 +2331,27 @@ function initVim$1(CodeMirror) {
         actions.enterInsertMode(cm, {head: finalHead}, cm.state.vim);
       },
       // delete is a javascript keyword.
-      'delete': function(cm, args, ranges) {
+      'delete': function(cm, args, ranges, oldAnchor) {
         var finalHead, text;
         var vim = cm.state.vim;
         if (!vim.visualBlock) {
           var anchor = ranges[0].anchor,
               head = ranges[0].head;
+          /* 行级删除删到**文末**时，必须连前面那个换行一起删。
+           *
+           * vim 里「删掉第 a..last 行」= 从 (a-1) 行尾删到文末，
+           * 于是最后一个被删行之前的换行也没了。原实现只处理了
+           * 「dd 在最后一行」这一个特例，多行的情况（d5j / 3dd 落在文末）
+           * 会留下一个空行：
+           *   ['abc','def','ghi'] 光标第 2 行按 d5j
+           *   nvim → ['abc']           我们 → ['abc', '']（多一个空行）
+           * 落到磁盘上就是文件末尾凭空多一行，diff 里看得见。
+           *
+           * 判据：行级 + 区间末端已到文末（head.line >= lastLine）→
+           * 起点前移一行行尾（首行时前移到 (0,0)）。 */
           if (args.linewise &&
-              head.line != cm.firstLine() &&
-              anchor.line == cm.lastLine() &&
-              anchor.line == head.line - 1) {
-            // Special case for dd on last line (and first line).
+              head.line >= cm.lastLine() &&
+              anchor.line <= cm.lastLine()) {
             if (anchor.line == cm.firstLine()) {
               anchor.ch = 0;
             } else {
@@ -2300,8 +2361,22 @@ function initVim$1(CodeMirror) {
           text = cm.getRange(anchor, head);
           cm.replaceRange('', anchor, head);
           finalHead = anchor;
+          /* 删除之后光标落在「原列」，行变短了就夹到行内 —— 这是 vim 的
+           * curswant。原实现统一跳首个非空白，于是 nvim 里 `dd` 在 ch=2
+           * 落地也是 ch=2，我们这里变成 0（缩进行更明显：ch=5 → 0）。
+           * 视觉模式不适用（Vd 之后 vim 落在行首），所以只在非视觉时改。 */
           if (args.linewise) {
-            finalHead = motions.moveToFirstNonWhiteSpaceCharacter(cm, anchor);
+            /* 保持「原列」（curswant），但**视觉模式删多行**时 nvim 回行首：
+             *   Vd  单行 → 保持原列（'abc' ch=2 → 删后 'def' ch=2）
+             *   Vjd 两行 → 0
+             *   dd / 2dd / d5j → 保持原列
+             * 判据：视觉模式且删掉的行数 > 1 → 行首；其余保持原列。 */
+            var single = (oldAnchor || anchor).line === anchor.line;
+            var toStart = vim.visualMode && !single;
+            var wantCh = toStart ? 0 : Math.max(0, Math.min(
+              oldAnchor ? oldAnchor.ch : anchor.ch,
+              Math.max(0, lineLength(cm, anchor.line) - 1)));
+            finalHead = new Pos(anchor.line, wantCh);
           }
         } else {
           text = cm.getSelection();
@@ -2314,7 +2389,7 @@ function initVim$1(CodeMirror) {
             args.linewise, vim.visualBlock);
         return clipCursorToContent(cm, finalHead);
       },
-      indent: function(cm, args, ranges) {
+      indent: function(cm, args, ranges, oldAnchor) {
         var vim = cm.state.vim;
         if (cm.indentMore) {
           var repeat = (vim.visualMode) ? args.repeat : 1;
@@ -2342,7 +2417,17 @@ function initVim$1(CodeMirror) {
             }
           }
         }
-        return motions.moveToFirstNonWhiteSpaceCharacter(cm, ranges[0].anchor);
+        /* vim 的 `>>` 之后光标**保持原列**（curswant），不跳到首个非空白。
+         * nvim 实测：`>>` 在 ch=0 → 仍 ch=0；ch=2 → 仍 ch=2；
+         * `<<` 在 ch=3、行缩到 'abc' → 夹到 ch=2。
+         * 原来统一 moveToFirstNonWhiteSpace，缩进后 ch 变成 2（跟着缩进走），
+         * 连按两次 `>>` 光标会一路右移。 */
+        /* ranges[0].anchor.ch 在行级选区里被 makeCmSelection 归零了，
+         * 所以「原列」必须从 oldAnchor 拿（evalInput 的第 4 个实参）。 */
+        var line0 = ranges[0].anchor.line;
+        var origCh = oldAnchor ? oldAnchor.ch : 0;
+        var want = Math.max(0, Math.min(origCh, Math.max(0, lineLength(cm, line0) - 1)));
+        return new Pos(line0, want);
       },
       indentAuto: function(cm, _args, ranges) {
         cm.execCommand("indentAuto");
@@ -2370,6 +2455,14 @@ function initVim$1(CodeMirror) {
         }
         cm.replaceSelections(swapped);
         if (args.shouldMoveCursor){
+          /* `~` 每按一次右移一格，但**不能越过行尾** —— nvim 在最后一格按
+           * `~`（'abc' ch=2 → 'abC'）光标留在 ch=2；`3~` 在 3 字行上同理，
+           * 停在最后一格而不是 ch=3（ch=3 是 CodeMirror 才有的「行尾之后」，
+           * 落到磁盘上看不出，但状态栏和后续 `x`/`a` 会跟着错）。
+           * 行尾留一格是 vim 的硬规则（normal 模式光标永远在字符上）。 */
+          var nl = newHead.line;
+          newHead.ch = Math.max(0, Math.min(newHead.ch,
+            Math.max(0, lineLength(cm, nl) - 1)));
           return newHead;
         } else if (!cm.state.vim.visualMode && args.linewise && ranges[0].anchor.line + 1 == ranges[0].head.line) {
           return motions.moveToFirstNonWhiteSpaceCharacter(cm, oldAnchor);
@@ -2679,17 +2772,59 @@ function initVim$1(CodeMirror) {
           curEnd = clipCursorToContent(cm, new Pos(curStart.line + repeat - 1,
                                                Infinity));
         }
+        /* 最后一行的 J：vim 里是**失败的编辑**，什么都不做、光标不动
+         * （nvim 实测 `['abc','def']` 在第 2 行按 J：文本不变、光标留 1:0）。
+         * 原实现会把光标挪到 curEnd（末行 clip 之后仍在原地，但 curswant
+         * 被写成 finalCh=3），于是光标跳到行尾 —— 用户按一下 J 光标自己
+         * 跑了一段。 */
+        if (curEnd.line <= curStart.line) {
+          if (vim.visualMode) exitVisualMode(cm, false);
+          return;
+        }
         var finalCh = 0;
         for (var i = curStart.line; i < curEnd.line; i++) {
-          finalCh = lineLength(cm, curStart.line);
           var tmp = new Pos(curStart.line + 1,
                         lineLength(cm, curStart.line + 1));
           var text = cm.getRange(curStart, tmp);
-          text = actionArgs.keepSpaces
-            ? text.replace(/\n\r?/g, '')
-            : text.replace(/\n\s*/g, ' ');
+          /* vim 的 J 有三条细则（nvim 实测）：
+           *   · 下一行去掉行首空白后再接上来
+           *   · 两行之间插一个空格 —— 但**当前行已经以空白结尾时不插**
+           *     （'abc ' + 'def' → 'abc def'，不是 'abc  def'）
+           *   · **下一行是空的 / 只有空白** → 什么也不插，直接并成一行
+           *     （'abc' + '' → 'abc'；不处理的话会留下 'abc ' 这种尾随空格）
+           * gJ（keepSpaces）则原样删除换行，不碰空白。 */
+          if (actionArgs.keepSpaces) {
+            /* gJ：光标落在接缝（被删掉的那个换行的位置） */
+            finalCh = curStart.ch + (text.indexOf('\n') < 0 ? text.length : text.indexOf('\n'));
+            text = text.replace(/\n\r?/g, '');
+          } else {
+            /* text 是「从当前光标位置到下一行行尾」的整段，所以要按**第一个
+             * 换行**切开：前段是当前行剩下的内容（一个字都不能动），
+             * 后段才是要接上来的下一行。 */
+            var nl = text.indexOf('\n');
+            var before = nl < 0 ? text : text.slice(0, nl);
+            var after = nl < 0 ? '' : text.slice(nl + 1).replace(/\r/g, '');
+            var leadStripped = after.replace(/^[ \t]+/, '');
+            if (leadStripped === '') {
+              text = before;                                    // 空行：并掉
+            } else if (/[ \t]$/.test(before)) {
+              text = before + leadStripped;                     // 已以空白结尾
+            } else {
+              text = before + ' ' + leadStripped;
+            }
+            /* vim 的 J 之后光标停在**接缝**上（那个空格的位置，没有空格时
+             * 停在最后一个字符上）。nvim 实测：
+             *   'abcdef' + 'ghij'（光标 ch=2）→ 'abcdef ghij' 光标 6
+             *   'abc' + 'def'                → 'abc def'   光标 3
+             *   'abc' + ''（无空格）          → 'abc'       光标 2
+             *   3J 'abc'/'def'/'ghi'          → 光标 7（最后一处接缝）
+             */
+            finalCh = curStart.ch + before.length;
+          }
           cm.replaceRange(text, curStart, tmp);
         }
+        finalCh = Math.max(0, Math.min(finalCh,
+          Math.max(0, lineLength(cm, curStart.line) - 1)));
         var curFinalPos = new Pos(curStart.line, finalCh);
         if (vim.visualMode) {
           exitVisualMode(cm, false);
@@ -2901,11 +3036,17 @@ function initVim$1(CodeMirror) {
           curStart = cm.getCursor('start');
           curEnd = cm.getCursor('end');
         } else {
+          /* `{count}r{char}` 的越界语义是 **失败**，不是「夹到行尾」。
+           * nvim 实测（'abc' 从 ch=0）：
+           *   3rx → 'xxx'   2rx → 'xxc'     4rx → 'abc'（不变！）
+           *   'a' 2rx → 'a'（不变）        'abcde' 从 ch=1：4rx → 'axxxx'，5rx → 不变
+           * 原实现把 replaceTo 夹到 line.length，于是 4rx 在 3 字行上
+           * 变成「全行替换」，做了 vim 拒绝做的事。 */
           var line = cm.getLine(curStart.line);
-          replaceTo = curStart.ch + actionArgs.repeat;
-          if (replaceTo > line.length) {
-            replaceTo=line.length;
+          if (actionArgs.repeat > line.length - curStart.ch) {
+            return;                       // motion 失败 → 什么都不改
           }
+          replaceTo = curStart.ch + actionArgs.repeat;
           curEnd = new Pos(curStart.line, replaceTo);
         }
         if (replaceWith=='\n') {
@@ -3298,10 +3439,31 @@ function initVim$1(CodeMirror) {
       var head = copyCursor(sel.head);
       var anchor = copyCursor(sel.anchor);
       if (mode == 'char') {
-        var headOffset = !exclusive && !cursorIsBefore(sel.head, sel.anchor) ? 1 : 0;
-        var anchorOffset = cursorIsBefore(sel.head, sel.anchor) ? 1 : 0;
-        head = offsetCursor(sel.head, 0, headOffset);
-        anchor = offsetCursor(sel.anchor, 0, anchorOffset);
+        /* vim 的视觉模式里光标可以停在「行尾之后一格」（ch = 行长），
+         * 那个位置代表**行末的换行本身**（不是「最后一个字符之后」）。
+         * nvim 实测 'abc'/'def' 从 ch=0 起 `vllll`（head 到 ch=3）+ d
+         * → ['def']：'abc' 和那个换行一起没了。
+         * CodeMirror 的字符位置是「字符之间」，ch=3 只是「c 之后」，
+         * 直接算区间只会删掉 'c'。这里把它翻译成「下一行第 0 格」，
+         * 并且**不再加 +1 偏移** —— 换行已经在区间里了。 */
+        /* 注意必须先确认行号还在文档内 —— lineLength(cm, 越界行) 是 undefined，
+         * 读 .length 会直接抛 TypeError 把整个 keydown 打断（实测踩到）。 */
+        var headIn = head.line >= cm.firstLine() && head.line <= cm.lastLine();
+        var anchorIn = anchor.line >= cm.firstLine() && anchor.line <= cm.lastLine();
+        /* 只对**视觉模式**做这个翻译。operator + motion 的场景（C / D /
+         * d$）里，head.ch = 行长 恰好表示「到行尾、不含换行」，后面
+         * clipToLine 会正确剥离尾随换行；这时候也翻译成下一行就变成
+         * 「把换行一起删了」—— C 在 'abc' ch=1 会得到 'aXXdef' 而不是
+         * nvim 的 'aXX\ndef'。 */
+        var inVisual = !!(cm.state.vim && cm.state.vim.visualMode);
+        var headPastEol = inVisual && headIn && head.ch >= lineLength(cm, head.line)
+          && head.line < cm.lastLine();
+        var anchorPastEol = inVisual && anchorIn && anchor.ch >= lineLength(cm, anchor.line)
+          && anchor.line < cm.lastLine();
+        var headOffset = (!exclusive && !cursorIsBefore(sel.head, sel.anchor) && !headPastEol) ? 1 : 0;
+        var anchorOffset = (cursorIsBefore(sel.head, sel.anchor) && !anchorPastEol) ? 1 : 0;
+        head = headPastEol ? new Pos(head.line + 1, 0) : offsetCursor(sel.head, 0, headOffset);
+        anchor = anchorPastEol ? new Pos(anchor.line + 1, 0) : offsetCursor(sel.anchor, 0, anchorOffset);
         return {
           ranges: [{anchor: anchor, head: head}],
           primary: 0

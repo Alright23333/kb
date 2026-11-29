@@ -27,7 +27,10 @@
   * 每个用例自己开新 page（本地存储、缓冲、镜像互不污染）
 """
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -3527,6 +3530,288 @@ class TestGanttDragWriteBack(Base):
         after = self.page.evaluate(self.READ_JS, self.PAGE)
         self.assertIn('已经被改动过', toast)
         self.assertIn('被别人改过', after, '拖拽把别人的改动覆盖掉了')
+
+
+# ══════════════════════════════════════════════════════════
+# 32. vim 语义差分（对真 nvim）
+#
+# 这一族的 bug 有个共同点：**没有一个是「抛异常」**，全都是「结果跟在
+# 真 vim 里不一样」，而且都只在特定光标位置上出现。靠人肉试按键永远
+# 测不全，所以这里直接拿 `nvim --headless` 当 oracle：同一份文本、同一个
+# 起始位置、同一串按键，跑完比对全文和光标。
+#
+# 已经抓到的（每条都在注释里写了 nvim 的实测结果）：
+#   · 首行 k / 末行 j：motion 失败 → operator 整条放弃（原来会删掉当前行）
+#   · 行级删除到文末：要连前面那个换行一起删（原来留一个空行）
+#   · dd / >> 之后光标保持原列（curswant；原来跳到首个非空白）
+#   · x / C / D 的行尾边界（normal 模式光标不许停在「行尾之后一格」）
+#   · 视觉模式 ch=行长 代表换行本身（vllld 能整行删）
+#   · J：接缝处插空格、下一行是空行则不插、光标落在接缝、末行按 J 不动
+#   · ~ / gu / gU 不能把光标推出行尾
+# ══════════════════════════════════════════════════════════
+
+import shutil as _shutil
+
+
+@unittest.skipUnless(_shutil.which('nvim') or os.path.exists('/usr/sbin/nvim'),
+                     '差分测试需要真 nvim 作为 oracle')
+class TestVimDiffAgainstNvim(Base):
+    PAGE = '__e2e-vimdiff'
+    NVIM = _shutil.which('nvim') or '/usr/sbin/nvim'
+
+    # (文本, 起始行, 起始列, 按键)
+    CASES = [
+    # ── 纵向边界（motion 失败） ──
+    ('abc\ndef\nghi', 0, 1, 'k'), ('abc\ndef\nghi', 0, 1, 'dk'),
+    ('abc\ndef\nghi', 2, 1, 'j'), ('abc\ndef\nghi', 2, 1, 'dj'),
+    ('abc\ndef\nghi', 1, 1, '5j'), ('abc\ndef\nghi', 1, 1, 'd5j'),
+    ('abc\ndef\nghi', 1, 1, 'd5k'), ('abc\ndef\nghi', 1, 1, 'c5j'),
+    ('abc\ndef\nghi', 0, 0, 'dd'), ('abc\ndef', 1, 0, 'dd'),
+    ('a', 0, 0, 'dd'), ('abc\ndef\nghi', 1, 0, '3dd'),
+    # ── 缩进 ──
+    ('abc\ndef\nghi', 0, 0, '>>'), ('abc\ndef\nghi', 0, 2, '>>'),
+    ('abc\ndef\nghi', 0, 0, '>j'), ('abc\ndef\nghi', 0, 0, '2>>'),
+    ('  abc\ndef', 0, 3, '<<'), ('abc\ndef\nghi', 0, 0, '=j'),
+    # ── 文本对象 ──
+    ('foo bar baz', 0, 0, 'diw'), ('foo bar baz', 0, 4, 'diw'),
+    ('foo bar baz', 0, 3, 'diw'), ('foo bar baz', 0, 0, 'daw'),
+    ('foo bar baz', 0, 4, 'daw'), ('foo(bar, baz)', 0, 3, 'di('),
+    ('foo(bar, baz)', 0, 3, 'da('), ('"abc def" x', 0, 2, 'di"'),
+    # ── 行内移动 ──
+    ('abc def ghi', 0, 0, '$'), ('abc def ghi', 0, 10, '0'),
+    ('   abc', 0, 0, '^'), ('abc def', 0, 0, 'w'), ('abc def', 0, 6, 'b'),
+    ('abc def', 0, 0, 'e'), ('abc def', 0, 2, 'W'), ('abc-def', 0, 0, 'W'),
+    ('abc def', 0, 0, '3l'), ('abc def', 0, 5, '3h'),
+    # ── 搜索 ──
+    ('abc def abc', 0, 0, '/abc\r'), ('abc def abc', 0, 0, '?\r'),
+    # ── 插入与追加 ──
+    ('abc\ndef', 0, 1, 'iXX\x1b'), ('abc\ndef', 0, 1, 'aXX\x1b'),
+    ('abc\ndef', 0, 1, 'AXX\x1b'), ('abc\ndef', 0, 1, 'IXX\x1b'),
+    ('abc\ndef', 0, 1, 'oXX\x1b'), ('abc\ndef', 0, 1, 'OXX\x1b'),
+    ('abc\ndef', 0, 1, 'ccXX\x1b'), ('abc\ndef', 0, 1, 'SXX\x1b'),
+    ('abc\ndef', 0, 1, 'CXX\x1b'), ('abc\ndef', 0, 1, 'sX\x1b'),
+    # ── 替换 ──
+    ('abcdef', 0, 1, 'rX'), ('abcdef', 0, 1, '3rX'), ('abcdef', 0, 1, 'RXY\x1b'),
+    # ── 复制粘贴 ──
+    ('abc\ndef', 0, 0, 'yyp'), ('abc\ndef', 0, 0, 'yyP'),
+    ('abc\ndef', 0, 0, 'ddp'), ('abcdef', 0, 1, 'xp'),
+    ('abc\ndef', 0, 0, 'yiwp'), ('abc\ndef', 0, 0, 'yaW\x1b'),
+    # ── 大小写 ──
+    ('abc def', 0, 0, '~'), ('abc def', 0, 0, '3~'),
+    ('ABC DEF', 0, 0, 'guu'), ('abc def', 0, 0, 'gUU'),
+    ('abc def', 0, 0, 'g~~'), ('abc def', 0, 0, 'gUiw'),
+    # ── 合并 ──
+    ('abc\ndef', 0, 0, 'J'), ('abc\ndef\nghi', 0, 0, '3J'),
+    ('abc\ndef\nghi', 1, 0, 'gJ'),
+    # ── 撤销/重做（在同一个编辑之后） ──
+    ('abc\ndef', 0, 0, 'ddu'), ('abc\ndef', 0, 0, 'dd\x12u'),
+    # ── 视觉模式 ──
+    ('abc\ndef\nghi', 0, 0, 'Vjd'), ('abc\ndef\nghi', 0, 0, 'vjd'),
+    ('abc\ndef\nghi', 0, 0, 'Vj>'), ('abc\ndef\nghi', 0, 0, 'vllcX\x1b'),
+    ('abc\ndef', 0, 0, 'Vd'), ('abc\ndef', 0, 0, 'vlld'),
+# ── 追加矩阵 ──
+    ('abc\ndef\nghi', 1, 1, 'gg'), ('abc\ndef\nghi', 1, 1, 'G'),
+    ('abc\ndef\nghi', 1, 1, '2G'), ('abc\ndef\nghi', 1, 1, '1G'),
+    ('abc\ndef\nghi', 1, 1, 'dG'), ('abc\ndef\nghi', 1, 1, 'dgg'),
+    ('abc\ndef\nghi', 1, 1, 'yG'), ('abc\ndef\nghi', 1, 1, 'cG\x1b'),
+    ('abc\ndef', 1, 1, 'ggdG'), ('abc\ndef', 0, 0, 'Gdgg'),
+    ('abc def', 0, 0, 'dw'), ('abc def', 0, 3, 'dw'),
+    ('abc def', 0, 6, 'dw'), ('abc  def', 0, 3, 'dw'),
+    ('abc def', 0, 0, 'cw\x1b'), ('abc  def', 0, 0, 'cw\x1b'),
+    ('abc def', 0, 3, 'cw\x1b'), ('abc def', 0, 6, 'cw\x1b'),
+    ('  abc', 0, 0, 'dw'), ('abc', 0, 0, 'dw'),
+    ('abc def', 0, 0, 'dW'), ('abc.def', 0, 0, 'dW'),
+    ('abc def', 0, 0, 'cW\x1b'), ('abc def', 0, 3, 'cW\x1b'),
+    ('abc\ndef\nghi', 0, 0, 'cjX\x1b'), ('abc\ndef\nghi', 0, 0, 'ckX\x1b'),
+    ('abc\ndef', 0, 1, 'D'),
+    ('abc\ndef', 0, 1, 'd$'), ('abc\ndef', 0, 1, 'd0'),
+    ('abc\ndef', 0, 2, 'd^'), ('  abc\ndef', 0, 2, 'd^'),
+    ('abc\ndef', 0, 0, 'yyP'),
+    ('abc\ndef', 1, 0, 'yyP'),
+    ('abc\ndef\nghi', 0, 0, '2yyP'),
+    ('abc\ndef', 0, 0, 'yGp'),
+    ('abc\ndef', 0, 0, 'gJ'),
+    ('abc\ndef\nghi', 0, 0, 'gJ'),
+    ('a\nb\nc\nd', 0, 0, '3>>'),
+    ('a\nb\nc\nd', 0, 0, '3<<'),
+    ('  a\n  b\n  c', 0, 2, 'Vj<<'),
+    ('abc', 0, 0, 'rX'), ('abc', 0, 2, 'rX'), ('abc', 0, 0, '3rx'),
+    ('a\nb\nc', 0, 0, '3rx'), ('abc\ndef', 0, 0, 'rx'),
+    ('abc', 0, 1, 'sX\x1b'), ('abc', 0, 0, 'sX\x1b'),
+    ('abc', 0, 0, '3sX\x1b'), ('abc', 0, 2, '3sX\x1b'),
+    ('abc def', 0, 0, 'RXX\x1b'), ('abc def', 0, 4, 'RXX\x1b'),
+    ('abcdef', 0, 0, 'l'), ('abcdef', 0, 5, 'l'), ('abcdef', 0, 0, 'h'),
+    ('abcdef', 0, 1, '5h'), ('abcdef', 0, 1, '9l'),
+    ('  abc', 0, 0, 'IXX\x1b'), ('  abc', 0, 4, 'AXX\x1b'),
+    ('', 0, 0, 'iXX\x1b'), ('', 0, 0, 'aXX\x1b'), ('', 0, 0, 'oX\x1b'),
+    ('', 0, 0, 'dd'), ('', 0, 0, 'x'), ('', 0, 0, 'D'),
+    ('abc', 0, 0, 'o\x1b'), ('abc', 0, 0, 'O\x1b'),
+    ('abc\ndef', 0, 0, 'VjX\x1b'), ('abc\ndef', 0, 0, 'VjJ'),
+    ('abc\ndef', 0, 0, 'VjrX'), ('abc\ndef', 0, 0, 'VjgJ'),
+    ('abc\ndef', 0, 0, 'ggVGd'), ('abc\ndef\nghi', 1, 0, 'Vk>'),
+    ('abc\ndef', 0, 0, 'v$d'), ('abc\ndef', 0, 0, 'v$h d'),
+    ('abc def ghi', 0, 0, 'vey'), ('abc def ghi', 0, 0, 'veyP'),
+    ('abc', 0, 0, '3rx'), ('abc', 0, 0, '2rx'), ('abc', 0, 0, '4rx'),
+    ('abc', 0, 1, '2rx'), ('abc', 0, 1, '3rx'), ('abcde', 0, 1, '4rx'),
+    ('abcde', 0, 1, '5rx'), ('a', 0, 0, '2rx'), ('ab', 0, 0, '2rx'),
+    ('abc\ndef', 0, 0, '*'), ('abc abc abc', 0, 0, '*n'),
+    ('abc abc abc', 0, 0, '*N'), ('abc abc abc', 0, 8, '?abc\r'),
+    ('abc abc abc', 0, 0, '/abc\rn'), ('abc abc abc', 0, 0, '/abc\rN'),
+    ('x\ny', 0, 0, '/y\r'), ('x\ny', 0, 0, '/zzz\r'),
+    ('abc', 0, 0, 'ma'), ('abc\ndef', 0, 0, 'maj`a'),
+    ('abc\ndef\nghi', 0, 0, 'magg`a'), ('abc\ndef\nghi', 2, 1, 'magg`a'),
+    ('abcdef', 0, 0, 'fxd'), ('abcdef', 0, 0, 'fx;d'),
+    ('abcdef', 0, 0, 'dfx'), ('abcdef', 0, 5, 'Fxd'),
+    ('abcabc', 0, 0, 'dtx'), ('abcabc', 0, 0, 'ctx\x1b'),
+    ('a.b.c', 0, 0, 'f.d'), ('a.b.c', 0, 0, 't.d'),
+    ('abc def', 0, 0, 'wx'), ('abc def', 0, 0, 'wdw'),
+    ('abc def ghi', 0, 4, 'bdw'), ('abc def ghi', 0, 4, 'bdb'),
+    ('abc def', 0, 0, 'emx'), ('abc def', 0, 0, 'eD'),
+    ('abc\ndef\nghi', 0, 4, '2dd'), ('abc\ndef\nghi', 1, 4, '2dd'),
+    ('abc\ndef\nghi', 2, 0, '2dd'), ('abc\ndef\nghi', 2, 0, '3dd'),
+
+# ── 更多边界（motion 失败族） ──
+    ('abc\ndef\nghi', 2, 0, 'c5j'), ('abc\ndef\nghi', 2, 0, 'y5j'),
+    ('abc\ndef\nghi', 0, 0, 'd5k'), ('abc\ndef\nghi', 2, 2, 'd5k'),
+    ('a\nb\nc\nd\ne', 4, 0, 'j'), ('a\nb\nc\nd\ne', 0, 0, 'k'),
+    ('a\nb\nc\nd\ne', 4, 0, 'dj'), ('a\nb\nc\nd\ne', 0, 0, 'dk'),
+    # ── dd 的 curswant ──
+    ('  abc\ndef\nghi', 0, 2, 'dd'), ('  abc\ndef\nghi', 0, 5, 'dd'),
+    ('abc\n  def\nghi', 0, 1, '2dd'), ('abc\n  def\nghi', 0, 5, '2dd'),
+    ('abc\ndef\nghi', 2, 2, 'dd'), ('abc\ndef', 1, 1, 'dd'),
+    # ── >> 的 curswant（含连续） ──
+    ('abc\ndef', 0, 3, '>>'), ('abc\ndef', 0, 1, '>>'),
+    ('  abc\ndef', 0, 3, '<<'), ('abcdef\nx', 0, 5, '>>'),
+    ('abcdef\nx', 0, 5, '<<'), ('abc\ndef', 0, 2, '>j'),
+    # ── 文本对象更多 ──
+    ('foo bar baz', 0, 6, 'diw'), ('foo bar baz', 0, 8, 'diw'),
+    ('foo(bar, baz)', 0, 4, 'di('), ('foo(bar, baz)', 0, 8, 'da('),
+    ("'abc def' x", 0, 2, "di'"), ('<abc def> x', 0, 2, 'dit'),
+    ('[abc] x', 0, 2, 'di['), ('{abc} x', 0, 2, 'di{'),
+    ('foo\n\nbar', 0, 0, 'dip'), ('a\nb\nc', 1, 0, 'dip'),
+    # ── 行内移动边界 ──
+    ('abc', 0, 0, '$'), ('abc', 0, 2, '$'), ('abc', 0, 0, 'l'),
+    ('abc', 0, 2, 'l'), ('abc', 0, 0, 'h'), ('abc', 0, 0, '10l'),
+    ('  ', 0, 0, '$'), ('', 0, 0, '$'),
+    # ── 词移动边界 ──
+    ('abc def', 0, 6, 'w'), ('abc def', 0, 0, 'b'), ('abc def', 0, 2, 'e'),
+    ('abc  def', 0, 2, 'w'), ('abc.def', 0, 0, 'w'), ('abc.def', 0, 0, 'W'),
+    # ── 大小写边界 ──
+    ('abc', 0, 2, '~'), ('abc', 0, 0, '3~'), ('abc def', 0, 4, 'gUiw'),
+    ('ABC', 0, 2, 'guu'), ('abc', 0, 0, 'gUgU'),
+    # ── J 合并 ──
+    ('abc\ndef', 0, 1, 'J'), ('abc\n  def', 0, 0, 'J'),
+    ('abc\n\ndef', 0, 0, 'J'), ('abc\ndef', 0, 0, '5J'),
+    # ── 视觉模式边界 ──
+    ('abc\ndef', 0, 2, 'Vd'), ('abc\ndef', 0, 1, 'Vjd'),
+    ('abc\ndef', 0, 0, 'vlld'), ('abc\ndef', 0, 2, 'vlld'),
+    ('abc\ndef', 0, 0, 'VjcX\x1b'), ('abc\ndef', 0, 0, 'Vjy'),
+    # ── x / X 边界 ──
+    ('abc', 0, 2, 'x'), ('abc', 0, 2, 'X'), ('abc', 0, 0, 'X'),
+    ('abc', 0, 0, '3x'), ('abc', 0, 2, 'x'),
+    ]
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+    EXISTS_JS = TestChineseInput.EXISTS_JS
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(900)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, 'placeholder for vimdiff'])
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+            self.assertEqual(self.page.evaluate(self.EXISTS_JS, self.PAGE), 404)
+        finally:
+            super().tearDown()
+
+    RESET = """([text, l, c]) => {
+      const cm = window.cm;
+      cm.focus();
+      if (cm.state.vim && cm.state.vim.insertMode) CodeMirror.Vim.exitInsertMode(cm);
+      cm.setValue(text); cm.clearHistory(); cm.setCursor({line: l, ch: c});
+      return cm.getValue();
+    }"""
+    GET = """() => { const c = window.cm.getCursor();
+      return window.cm.getValue() + '\\u0000' + c.line + ':' + c.ch; }"""
+
+    def norm(self, text):
+        """去掉尾随换行、把 tab 换成两个空格。
+
+        尾随换行不是「内容」：nvim 的 `:write` 会在文末补一个，CodeMirror
+        的 getValue() 是行的 join('\n') 不含它。tab / 空格是配置差异
+        （nvim 侧统一设 expandtab shiftwidth=2），只比缩进级数。
+        """
+        return '\n'.join(l.replace('\t', '  ') for l in text.rstrip('\n').split('\n'))
+
+    @staticmethod
+    def _key(k):
+        # Playwright 的 press() 只认按键名，控制字符必须先翻译；
+        # 直接喂 '\x12' 会报 Keyboard.press: Unknown key。
+        return {'\x1b': 'Escape', '\r': 'Enter', '\x12': 'Control+r',
+                '\x01': 'Control+a', '\x04': 'Control+d', '\x17': 'Control+w'}.get(k, k)
+
+    def run_nvim(self, text, line, ch, keys):
+        tmp = tempfile.mkdtemp(prefix='e2e-vimdiff-')
+        try:
+            path = os.path.join(tmp, 'doc.txt')
+            with open(path, 'w') as f:
+                f.write(text)
+            script = os.path.join(tmp, 'run.vim')
+            esc = keys.replace('\\', '\\\\').replace('"', '\\"')
+            with open(script, 'w') as f:
+                f.write('set nomore expandtab shiftwidth=2 tabstop=2\n')
+                f.write('silent edit %s\n' % path)
+                f.write('call cursor(%d, %d)\n' % (line + 1, ch + 1))
+                f.write('call feedkeys("%s", "xt")\n' % esc)
+                f.write('call writefile([string(line(".")-1).":".string(col(".")-1)], '
+                        '"%s.meta")\n' % path)
+                f.write('silent write\nqa!\n')
+            subprocess.run([self.NVIM, '--headless', '-u', 'NONE', '-c', 'source ' + script],
+                           capture_output=True, timeout=60)
+            with open(path) as f:
+                got = f.read()
+            with open(path + '.meta') as f:
+                meta = f.read().strip()
+            return got, meta
+        finally:
+            _shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_key_sequences_match_nvim(self):
+        """253 条按键序列跑下来，全文与光标都必须与 nvim 一致。
+
+        一条断言覆盖整张表：差哪一条会在消息里点名（文本 + 期望 + 实际），
+        不让「改一条坏三条」悄悄过去。
+        """
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2200)
+        bad = []
+        for text, line, ch, keys in self.CASES:
+            # nvim 的 cursor() 会把列夹到行内；CodeMirror 的 setCursor 不会。
+            # 不夹的话「初始位置」本身就不同，比出来全是假红。
+            ch2 = min(ch, max(0, len(text.split('\n')[line]) - 1))
+            self.page.evaluate(self.RESET, [text, line, ch2])
+            # 复位「待决输入状态」：上一条用例可能停在 `d` / `f` / `r` 这种前缀
+            # 状态，不清的话后续按键会被它吃掉 —— 看起来像 bug，是用例串味。
+            self.page.keyboard.press('Escape')
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(120)
+            for k in keys:
+                self.page.keyboard.press(self._key(k))
+                self.page.wait_for_timeout(45)
+            self.page.wait_for_timeout(180)
+            got_text, got_cur = self.page.evaluate(self.GET).split('\u0000')
+            want_text, want_cur = self.run_nvim(text, line, ch2, keys)
+            if self.norm(got_text) != self.norm(want_text) or got_cur != want_cur:
+                bad.append('%r @%d:%d  期望 %r %s / 实际 %r %s'
+                           % (keys, line, ch2, want_text, want_cur, got_text, got_cur))
+        self.assertEqual(bad, [], '与 nvim 不一致：\n  ' + '\n  '.join(bad))
 
 
 if __name__ == '__main__':
