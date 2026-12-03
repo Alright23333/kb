@@ -88,6 +88,16 @@ vendor 加载（`document.write`，base 前缀先算）。**没有任何应用�
   不要在 JS 里逐元素写 inline style —— 后渲染的卡片会漏、切主题会残留
 - **不要新增 `@media (prefers-color-scheme)` 的第二套变量**：媒体查询块
   特异性 (0,2,0) 会静默压过用户显式选择的 `[data-scheme]`（(0,1,0)）
+- **vim 有一条容易漏掉的 operator 规则：排他 motion 行级化**
+  （`:help exclusive-linewise`）。当排他 motion 的终点落在**真空行行首**、
+  且起点在起始行的**首个非空白列之内**（实测是 `ch <= firstNonWS`，比帮助
+  写的 `==` 宽），该 motion 按**行级**处理。判据必须是 motion 名
+  （`moveByParagraph`），不能只看形状 —— `d0`/`d^`/`ck` 也符合那个形状。
+  另外「删到的是 `[起点行, 落点行)`」，**不含落点那个空行**：
+  `expandSelectionToLine` 会 `curEnd.line++`，所以要先把 `curEnd` 收一行。
+- **只按「形状」判断语义会误伤大量无关操作**。把「落点在末行」当成
+  「删到文件末尾」时漏了 `kbTarget.line > curStart.line`，单行文档里
+  `}` 原地不动就命中，`diw`/`dw`/`cw`/`ck`/`~`/`gUiw` 一次坏掉 21 个用例。
 - **带 `!important` 的 CSS 声明会压过普通 inline style**。`hint.css` 里
   `.CodeMirror-hints { max-height: 16em !important }`，于是
   `hints.style.maxHeight = '72px'` **完全无效** —— 弹窗仍按 200px 渲染。

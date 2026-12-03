@@ -721,7 +721,7 @@ static/vendor/
 - [x] 页面总数不受 `/api/pages` 的 500 上限影响（`/api/pages/count` + offset 分页）
 - [x] 分屏（`:vsplit` / `Ctrl-w v` / `Ctrl-w w` / `Ctrl-w c`，两栏各自独立的脏状态与撤销栈）
 - [x] 甘特图拖拽写回任务页（`on_date_change` → 只改 `start:` / `due:`，行变过就拒写）
-- [x] vim 语义差分（对真 nvim 0.12.2 跑 288 例按键序列，全文与光标全一致）
+- [x] vim 语义差分（对真 nvim 0.12.2 跑 318 例按键序列，全文与光标全一致）
 - [x] 命令面板 `Ctrl+K`（模糊匹配页名 + 插件命令 + ex 命令，Tab 切分组）
 - [x] Markdown 斜杠菜单（`/h1` `/list` `/todo` `/code` `/bold` …，22 条命令）
 - [x] MCP 错误路径全部 `raise ToolError`（协议层 `isError=true`，客户端能识别失败）
