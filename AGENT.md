@@ -668,7 +668,7 @@ frappe-gantt 的 `on_date_change(task, newStart, newEnd)` 里后两个是
 - 起点列要夹到行内：nvim 的 `cursor()` 会夹，CodeMirror 的 `setCursor` 不会
 - 比缩进只能比**级数**（nvim 侧设 `expandtab shiftwidth=2 tabstop=2`）
 
-矩阵现在 **281 例**（`tests/test_frontend.py` 的 `TestVimDiffAgainstNvim` 内嵌同一张表，
+矩阵现在 **288 例**（`tests/test_frontend.py` 的 `TestVimDiffAgainstNvim` 内嵌同一张表，
 有 nvim 才跑）。**改 `vim.js` 之后先跑差分矩阵，再跑 e2e。**
 
 ### 50. 「删一行」删的是**离开这一行的那个换行**，不是「进入下一行的那个」
@@ -697,6 +697,21 @@ head   = (endLine, len(endLine))                // 删到文末例外：(lastLin
 2. 光修第一条区间还是 `(line,0)→(line+1,0)`，仍得 `ac` —— 必须做上面那个规范化。
 
 视觉行模式落点比普通模式**高一行**，`2dd` 落 `startLine` 而不是 `endLine`。
+
+### 51. vim 的行为有现成查询口时，别从行为反推
+
+`g;`/`g,` 的 changelist 语义不是「试出来的」，是 `nvim --headless` 里
+直接调 `getchangelist()`（返回 `[条目, 下标]`）查出来的。
+反推法要试几十组才收得住，查询口一次就给全了。
+
+坑在于这个函数的返回值形状：条目是 **dict**（`lnum`/`col`/`coladd`）不是 list。
+按 list 索引写会直接报错，脚本静默退出、输出空白 ——
+看起来像「nvim 什么都没返回」，白白误判一轮。
+
+同理：`g;`/`g,` 的条目合并规则试了三种判据才对。真正分开的是
+**行级 vs 字符级**（`dd` 永远新增、`x` 同行合并），
+不是「行号相同」也不是「位置完全相同」。判据说服自己之前，先想想
+「用户看到的是什么」—— 「在一行里改了几下」vs 「删掉一行」本来就是两类事。
 
 **这类 bug 的可怕之处是它不留痕迹**：磁盘上就是两段内容合成一段，
 `git diff` 看不出是哪一步干的，只有拿 nvim 并排比对才看得见。
