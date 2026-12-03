@@ -12,7 +12,7 @@
 | 应用逻辑 | `static/app.js` | 4895 行（最后约 300 行是 vim 层）|
 | 插件内核 | `static/plugin.js` | 475 行（lazy.nvim 模型）|
 | 面板容器 | `static/panel.js` | 247 行 |
-| 插件实现 | `static/plugins/` | 8 个（1330 行）|
+| 插件实现 | `static/plugins/` | 10 个 |
 | 主题 | `static/themes/` | 结构层 + 4 flavour |
 | 离线壳 | `static/sw.js` | 135 行（**改外壳必须 bump VERSION**）|
 
@@ -77,6 +77,9 @@ vendor 加载（`document.write`，base 前缀先算）。**没有任何应用�
 - 全局事件委托在 `app.js` 底部：`[data-page]` / `[data-tag]` / `[data-nav]`
   / `[data-close]` / `[data-buffer]` …
 - `navigate(target, arg)` 是唯一路由入口 → `dispatch()` → 各 `show*()`
+  **第一个参数是 target 类型**（`'page'` / `'edit'` / `'graph'` / `'trash'`…），
+  不是路径。传 `navigate('/page/x')` 会掉进 `switch` 的 `default` 分支、
+  被当成**页面名**去查 —— 界面关了、页面没跳、**一句报错都没有**。
 - **主题**：`html[data-scheme="catppuccin-<flavour>"]`，四个 flavour 的
   语义别名与 CodeMirror 分组全在 `static/themes/catppuccin.css`（结构层），
   每个 flavour 只写 15 行色板（latte 例外 48 行）。**不要为某个 flavour
@@ -85,6 +88,13 @@ vendor 加载（`document.write`，base 前缀先算）。**没有任何应用�
   不要在 JS 里逐元素写 inline style —— 后渲染的卡片会漏、切主题会残留
 - **不要新增 `@media (prefers-color-scheme)` 的第二套变量**：媒体查询块
   特异性 (0,2,0) 会静默压过用户显式选择的 `[data-scheme]`（(0,1,0)）
+- **懒加载插件的 `event` 钩子收到的是 payload 对象，不是 cm 本身**。
+  `KB.trigger('editor', { cm: c })` 传的是 `{cm}`；直接把入参当编辑器用会
+  报 `editor.on is not a function`，插件的补挂流程整个被打断 ——
+  表现出来就是「插件装了但不起作用」，控制台里只有一行
+  `[plugin catch-up] <name> editor TypeError`。
+  另外插件是在**第一次该事件**里才被拉起来的，那时它自己的钩子还没挂上，
+  所以必须自己补一次 catch-up（`api.cm` 取当前编辑器挂监听）。
 - 移动端不是补丁层，是一等公民：`:touchui` / `:vimui` / `:autoinput` 切换
   输入模式，动作坞 + 数字盘 + tabline 摘要条 + 横向滑切缓冲。设计见
   `docs/MOBILE-INPUT.md`
