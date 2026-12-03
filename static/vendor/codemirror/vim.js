@@ -1382,7 +1382,17 @@ function initVim$1(CodeMirror) {
           commandDispatcher.processMotion(cm, vim, {
             type: 'motion',
             motion: 'findNext',
-            motionArgs: { forward: true, toJumplist: command.searchArgs.toJumplist }
+            /* kbSearch：`d/pat` / `d?pat` 的落点是**匹配的起点**，
+             * 区间就是「光标到匹配起点」的纯 exclusive 区间。
+             * 不能走 clipToLine —— 那一层会把「终点在下一行第 0 列」
+             * 当成「motion 停在行尾空白」，把终点退回上一行行尾，
+             * 于是换行没被删掉，整行留了下来。nvim 实测：
+             *   ['alpha','beta','gamma'] 从 1:1 `d/beta`
+             *     → ['beta','gamma']        （删掉 'alpha' + 换行）
+             *   我们 → ['', 'beta','gamma'] （只删了 'alpha'）
+             * `?` 反向同理（`d?alpha` 在 4:1 → nvim ['delta']）。 */
+            motionArgs: { forward: true, toJumplist: command.searchArgs.toJumplist,
+                          kbSearch: true }
           });
         }
         function onPromptClose(query) {
@@ -1707,8 +1717,9 @@ function initVim$1(CodeMirror) {
             if (linewise) {
               // Expand selection to entire line.
               expandSelectionToLine(cm, curStart, curEnd);
-            } else if (motionArgs.forward) {
+            } else if (motionArgs.forward && !motionArgs.kbSearch) {
               // Clip to trailing newlines only if the motion goes forward.
+              // 搜索 motion 不参与（见 processSearch 里的 kbSearch 注释）。
               clipToLine(cm, curStart, curEnd);
             }
             mode = 'char';
@@ -2337,25 +2348,122 @@ function initVim$1(CodeMirror) {
         if (!vim.visualBlock) {
           var anchor = ranges[0].anchor,
               head = ranges[0].head;
-          /* 行级删除删到**文末**时，必须连前面那个换行一起删。
+          /* 行级删除的终点由 makeCmSelection 的 line 分支给出：
+           *   · 常规：被删区间的**下一行第 0 列**
+           *   · 删到文末：最后一行行尾
+           * 起点保持 (line, 0)，两者之间正好覆盖整行 + 行尾换行。
            *
-           * vim 里「删掉第 a..last 行」= 从 (a-1) 行尾删到文末，
-           * 于是最后一个被删行之前的换行也没了。原实现只处理了
-           * 「dd 在最后一行」这一个特例，多行的情况（d5j / 3dd 落在文末）
-           * 会留下一个空行：
-           *   ['abc','def','ghi'] 光标第 2 行按 d5j
-           *   nvim → ['abc']           我们 → ['abc', '']（多一个空行）
-           * 落到磁盘上就是文件末尾凭空多一行，diff 里看得见。
+           * 这里**不要**再按 head.line 判文末去前移 anchor。早先的版本在
+           * `head.line >= lastLine` 时把 anchor 前移到上一行行尾，于是
+           * 「删中间一行」也被当成「删到最后一行」，把**前面的**那个换行
+           * 一起吃了，两行粘死（数据损坏）：
+           *   nvim ['a','b','c'] 第 2 行 dd → ['a','c']
+           *   我们 → 'ac'
+           *   nvim ['a','','b']  第 2 行 dd → ['a','b']
+           * 真正的文末情形已经由 line 分支把 head 收回到 (lastLine, len)，
+           * 从 (line,0) 删到那里本来就是「整行到文末」，不需要特判。
+           */
+          text = cm.getRange(anchor, head);
+          var lastState = vim.lastEditInputState || {};
+          if (lastState.motion == "moveByWords" && !isWhiteSpaceString(text)) {
+            // Exclude trailing whitespace if the range is not all whitespace.
+            var match = (/\s+$/).exec(text);
+            if (match && lastState.motionArgs && lastState.motionArgs.forward) {
+              head = offsetCursor(head, 0, - match[0].length);
+              text = text.slice(0, - match[0].length);
+            }
+          }
+          var prevLineEnd = new Pos(anchor.line - 1, Number.MAX_VALUE);
+          var wasLastLine = cm.firstLine() == cm.lastLine();
+          if (head.line > cm.lastLine() && args.linewise && !wasLastLine) {
+            cm.replaceRange('', prevLineEnd, head);
+          } else {
+            cm.replaceRange('', anchor, head);
+          }
+          if (args.linewise) {
+            // Push the next line back down, if there is a next line.
+            if (!wasLastLine) {
+              cm.setCursor(prevLineEnd);
+              CodeMirror.commands.newlineAndIndent(cm);
+            }
+            // make sure cursor ends up at the end of the line.
+            anchor.ch = Number.MAX_VALUE;
+          }
+          finalHead = anchor;
+        } else if (args.fullLine) {
+            head.ch = Number.MAX_VALUE;
+            head.line--;
+            cm.setSelection(anchor, head);
+            text = cm.getSelection();
+            cm.replaceSelection("");
+            finalHead = anchor;
+        } else {
+          text = cm.getSelection();
+          var replacement = fillArray('', ranges.length);
+          cm.replaceSelections(replacement);
+          finalHead = cursorMin(ranges[0].head, ranges[0].anchor);
+        }
+        vimGlobalState.registerController.pushText(
+            args.registerName, 'change', text,
+            args.linewise, ranges.length > 1);
+        actions.enterInsertMode(cm, {head: finalHead}, cm.state.vim);
+      },
+      // delete is a javascript keyword.
+      'delete': function(cm, args, ranges, oldAnchor) {
+        var finalHead, text;
+        var vim = cm.state.vim;
+        if (!vim.visualBlock) {
+          var anchor = ranges[0].anchor,
+              head = ranges[0].head;
+          /* 行级删除的规范化 —— **这是 vim「删一行」的真正区间**。
            *
-           * 判据：行级 + 区间末端已到文末（head.line >= lastLine）→
-           * 起点前移一行行尾（首行时前移到 (0,0)）。 */
-          if (args.linewise &&
-              head.line >= cm.lastLine() &&
-              anchor.line <= cm.lastLine()) {
-            if (anchor.line == cm.firstLine()) {
-              anchor.ch = 0;
+           * 直觉上「删掉第 2 行」就是删 (1,0)→(2,0)，但那样删掉的是
+           * '\n' + 'b' + '\n' 里的中间部分，剩下的 'a' 和 'c' 会直接拼成
+           * 'ac' —— 两行被粘死。这是数据损坏，比多删一行严重得多。
+           *
+           * vim 的真实语义是：删掉「上一行行尾的那个换行」+「这一整行的
+           * 文字」，**不动**这一行末尾的换行（它变成新的行分隔符）。
+           * 于是区间是 (line-1, len) → (line, len)，正好删 '\nb'。
+           *
+           * nvim 实测（feedkeys 'xt'）：
+           *   ['a','b','c']      第 2 行 dd   → ['a','c']      区间 (0,1)-(1,1)
+           *   ['a','','b']       第 2 行 dd   → ['a','b']      区间 (0,1)-(1,0)
+           *   ['a','b','c']      第 3 行 dd   → ['a','b']      末行：终点收到行尾
+           *   ['a','b','c','d']  第 2 行 2dd  → ['a','d']      (0,1)-(2,1)
+           *   ['a','b','c']      第 1 行 dd   → ['b','c']      首行：从 (0,0) 起
+           *   ['a']              第 1 行 dd   → ['']           （文件清空）
+           */
+          var kbEndLine = anchor.line;
+          if (args.linewise) {
+            var lastLine = cm.lastLine();
+            var firstLine = cm.firstLine();
+            var startLine = anchor.line;
+            /* makeCmSelection 的 line 分支给出的终点是「被删区间的下一行
+             * 第 0 列」，要换算成「最后一个被删行的行尾」。 */
+            var endLine = head.ch === 0 ? head.line - 1 : head.line;
+            if (endLine > lastLine) endLine = lastLine;
+            if (startLine > lastLine) startLine = lastLine;
+            kbEndLine = endLine;
+
+            anchor = startLine > firstLine
+              ? new Pos(startLine - 1, lineLength(cm, startLine - 1))
+              : new Pos(firstLine, 0);
+
+            /* 删到文末时「这一行末尾的换行」不存在，终点就是文末。
+             * 首行 dd 是另一回事：起点在 (0,0)、没有「上一行的换行」可吃，
+             * 于是要**连这一行末尾的换行一起删**，否则文件会多出一个空行
+             * （nvim ['a','b','c'] 第 1 行 dd → ['b','c']）。 */
+            if (startLine === firstLine && firstLine < lastLine && endLine < lastLine) {
+              head = new Pos(endLine + 1, 0);
+            } else if (endLine >= lastLine) {
+              head = new Pos(lastLine, lineLength(cm, lastLine));
             } else {
-              anchor = new Pos(anchor.line - 1, lineLength(cm, anchor.line - 1));
+              head = new Pos(endLine, lineLength(cm, endLine));
+            }
+            /* 首行且只有一行（文件就一行）：直接清空。 */
+            if (firstLine === lastLine && startLine === firstLine) {
+              anchor = new Pos(firstLine, 0);
+              head = new Pos(lastLine, lineLength(cm, lastLine));
             }
           }
           text = cm.getRange(anchor, head);
@@ -2371,12 +2479,26 @@ function initVim$1(CodeMirror) {
              *   Vjd 两行 → 0
              *   dd / 2dd / d5j → 保持原列
              * 判据：视觉模式且删掉的行数 > 1 → 行首；其余保持原列。 */
+            /* 删除之后光标落在哪一行：
+             *   · 删的是**被删区间之前**那一行（起点被前移过）时，
+             *     光标回到「上一行」（也就是 anchor 所在行）。
+             *   · 删掉的是整个文件 / 首行时，落在新的第一行。
+             * 这里 anchor 已经被规范化成「上一行行尾」，所以落点就是
+             * anchor.line；行号再夹到文档真实范围内。
+             * nvim 实测 ['a','','b'] 第 2 行 dd → 光标 1:0（'b' 那行），
+             * 我们之前落在 0:0（'a' 那行）—— 差一行。 */
             var single = (oldAnchor || anchor).line === anchor.line;
             var toStart = vim.visualMode && !single;
+            /* 落点是「**最后一个被删行**在删除后对应的那一行」。
+             * 起点前移成「上一行行尾」之后，被删行的文字整体消失，
+             * 下一个幸存的行就是 endLine 所在行 —— 光标停在那里。
+             * nvim 实测 ['a','','b'] 第 2 行 dd → 光标 1:0（'b' 那行）；
+             * 早先落在 anchor.line（'a' 那行，0:0）—— 差一行。 */
+            var landLine = Math.min(kbEndLine, cm.lastLine());
             var wantCh = toStart ? 0 : Math.max(0, Math.min(
               oldAnchor ? oldAnchor.ch : anchor.ch,
-              Math.max(0, lineLength(cm, anchor.line) - 1)));
-            finalHead = new Pos(anchor.line, wantCh);
+              lineLength(cm, landLine)));
+            finalHead = new Pos(landLine, Math.min(wantCh, Math.max(0, lineLength(cm, landLine) - 1)));
           }
         } else {
           text = cm.getSelection();
@@ -3476,7 +3598,13 @@ function initVim$1(CodeMirror) {
           if (head.line > lastLine) {
             head.line = lastLine;
           }
-          head.ch = lineLength(cm, head.line);
+          /* head.ch === 0 表示 head 已经落在「被删区间的下一行行首」，
+           * 那是 expandSelectionToLine 给出的正确终点，不改 —— 改成行尾会
+           * 少删一个换行（两行粘死）。只有视觉模式里光标停在行中间
+           * （head.ch 非 0）才需要扩到行尾。 */
+          if (head.ch !== 0) {
+            head.ch = lineLength(cm, head.line);
+          }
         } else {
           head.ch = 0;
           anchor.ch = lineLength(cm, anchor.line);

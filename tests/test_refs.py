@@ -16,7 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from parse import parse as parse_content
+from parse import parse as parse_content, rewrite_links
 
 
 def _schema():
@@ -196,6 +196,80 @@ class TestRename(unittest.TestCase):
             kinds.get(old_name), "tag",
             "tag ref must NOT be rewritten — it comes from the content",
         )
+
+
+class TestRewriteLinks(unittest.TestCase):
+    """`rewrite_links` must rewrite prose but never code.
+
+    A `[[target]]` inside inline backticks, a fenced block, or an indented
+    block is a *sample*, not a link. Rewriting it corrupts the sample — and
+    the indented case is the sneaky one: it is masked to spaces before the
+    code regex runs, so a naive "find code with the regex" implementation
+    silently lets it through.
+    """
+
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        _seed(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _content(self):
+        return (
+            "# Ref\n\n"
+            "正文 [[Old]] 与 [[Old|别名]] 与 [[old]]。\n\n"
+            "`[[Old]]` 行内\n\n"
+            "```\n[[Old]] 围栏\n```\n\n"
+            "    [[Old]] 缩进\n\n"
+            "[[Other]]\n"
+        )
+
+    def test_rewrites_prose_only(self):
+        before = self._content()
+        after, n = rewrite_links(before, "Old", "New")
+        self.assertEqual(n, 3, "正文里正好三条（含大小写变体）")
+
+        self.assertIn("[[New]] 与 [[New|别名]]", after, "正文与别名都该改写")
+        self.assertIn("[[New]]。", after, "大小写变体要归一到新名")
+        self.assertIn("`[[Old]]` 行内", after, "行内代码不许动")
+        self.assertIn("[[Old]] 围栏", after, "围栏块不许动")
+        self.assertIn("    [[Old]] 缩进", after, "缩进代码块不许动")
+        self.assertIn("[[Other]]", after, "别的页不动")
+
+    def test_alias_survives(self):
+        after, _ = rewrite_links("见 [[Old|显示成这样]]。", "Old", "New")
+        self.assertEqual(after, "见 [[New|显示成这样]]。",
+                         "别名是给人看的，改名不该把它丢掉")
+
+    def test_case_insensitive_match(self):
+        after, n = rewrite_links("[[OLD]] [[old]] [[Old]]", "old", "New")
+        self.assertEqual(n, 3)
+        self.assertEqual(after, "[[New]] [[New]] [[New]]")
+
+    def test_no_match_is_noop(self):
+        before = "见 [[Other]]。"
+        after, n = rewrite_links(before, "Missing", "New")
+        self.assertEqual((after, n), (before, 0), "没命中就不该改动一个字节")
+
+    def test_rewrite_then_sync_keeps_refs_consistent(self):
+        """改写正文之后 _sync_refs 必须让 refs 指向新名（否则索引和正文打架）。"""
+        pid = _add_page(self.conn, "Source", self._content())
+        _sync_refs(self.conn, pid, self._content())
+        old_before = [r[0] for r in self.conn.execute(
+            "SELECT target_name FROM refs WHERE source_id=? AND kind='link'", (pid,))]
+        # refs 里存的是正文里**首次出现时的原样大小写**，所以是 'old'
+        # （正文第三条是 [[old]]）。这不是 bug —— 大小写不敏感只体现在匹配上。
+        self.assertEqual(sorted(old_before), ["Other", "old"])
+
+        after, n = rewrite_links(self._content(), "Old", "New")
+        self.assertEqual(n, 3)
+        _sync_refs(self.conn, pid, after)
+
+        links = [r[0] for r in self.conn.execute(
+            "SELECT target_name FROM refs WHERE source_id=? AND kind='link'", (pid,))]
+        self.assertEqual(sorted(links), ["New", "Other"],
+                         "代码里的 [[Old]] 不算链接，所以旧名应从 refs 里消失")
 
 
 class TestTagListQuery(unittest.TestCase):

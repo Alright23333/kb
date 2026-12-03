@@ -95,6 +95,7 @@ KB.define('hint', (api, opts) => {
           to: cur,
         };
       }, { completeSingle: false, alignWithWord: false });
+      preferAbove(c);
     };
 
     if (ctx.kind === 'page') {
@@ -102,6 +103,53 @@ KB.define('hint', (api, opts) => {
     } else {
       api.data.getTags().then(tags => finish(tags.map(t => (typeof t === 'string' ? t : (t.name || t.tag))))).catch(() => {});
     }
+  }
+
+  /* 弹窗与光标之间的间隙：约等于一行文字的高度，
+   * 让「弹窗」「光标/输入法候选」在视觉上分得开。 */
+  const IME_GAP = 28;
+
+  /* 把补全弹窗翻到光标上方，给输入法候选框腾出下方空间。
+   *
+   * show-hint 自己有「下方放不下就翻上去」的逻辑，但触发条件是**放不下**。
+   * 弹窗只有 ~200px，而光标通常在中上部，下方永远放得下 ——
+   * 于是弹窗稳稳地停在光标正下方，正好是中文输入法候选窗的位置。
+   * 用户的原话是「小狼毫的候选字框会把页面链接提示给挡住导致无法使用」。
+   *
+   * 判据不猜「有没有开输入法」（浏览器在组字结束前根本不知道），
+   * 而是直接优先使用上方空间：中文写作场景里上方通常是空的，
+   * 而下方要留给 IME。上方真的不够（比如光标贴着顶部）才留在下方。
+   */
+  function preferAbove(c) {
+    let tries = 0;
+    const place = () => {
+      const hints = document.querySelector('.CodeMirror-hints');
+      if (!hints) return false;
+      // show-hint 里的位置计算可能还没跑完（它在 setTimeout 里算），
+      // 太早改会被它后一次赋值覆盖 —— 等它先落到某个 top 上再动手。
+      const box = hints.getBoundingClientRect();
+      const coords = c.cursorCoords(c.getCursor(), 'window');
+      const top = coords.top;
+      const need = box.height + IME_GAP;
+      if (top < need) return true;            // 上方不够：维持原状，别再来回改
+      const want = Math.max(0, Math.round(top - box.height - IME_GAP));
+      if (Math.abs(box.top - want) < 2 && hints.classList.contains('kb-hint-above')) {
+        return true;                          // 已经在目标位置
+      }
+      hints.style.top = want + 'px';
+      hints.classList.add('kb-hint-above');
+      return true;
+    };
+    /* 弹窗由 show-hint 在**两次** setTimeout 之后才定位（先 append、
+     * 再算 overlap）。只等一个 rAF 会抢在它前面，改动被覆盖回去。
+     * 所以轮询几次：一旦某个 tick 之后位置稳定在目标值就停。
+     */
+    const tick = () => {
+      tries++;
+      if (place() || tries > 12) return;
+      setTimeout(tick, 16);
+    };
+    setTimeout(tick, 16);
   }
 
   function attach(c) {
@@ -118,7 +166,15 @@ KB.define('hint', (api, opts) => {
      * 两个事件都挂上，并去重。
      */
     function maybeComplete(instance, change) {
-      if (!change || change.origin !== '+input') return;
+      /* origin 不只 `+input`：退格/删除是 `+delete`。原来只认 `+input`，
+       * 于是用户报的场景（打了字 → 又删回 `[[`）菜单再也不弹 ——
+       * 删掉的是文字，但「光标已回到 [[ 之后」这个事实没变。
+       * 撤销/重做（`+undo`/`+redo`）同理，也该重新判定。 */
+      if (!change) return;
+      const okOrigin = change.origin === '+input' ||
+                       change.origin === '+delete' ||
+                       change.origin === '+undo' || change.origin === '+redo';
+      if (!okOrigin) return;
       const cur = instance.getCursor();
       /* 全角 `［［` / `【【` 也要自动弹（中文输入法常态）。见上面 fwNorm 的说明。 */
       const before = fwNorm(instance.getLine(cur.line).slice(0, cur.ch));

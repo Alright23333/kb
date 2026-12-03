@@ -2820,8 +2820,15 @@ function initCM() {
   defineEx('ls', () => runCommand('buffers', []));
   defineEx('buffers', () => runCommand('buffers', []));
   /* :only 在 vim 里是「只留当前窗口」；没有分屏时它等价于关掉别的缓冲。
-   * 分屏时**不能**走 closeOtherBuffers（那会连另一个窗口的页面一起关掉）。 */
-  defineEx('only', () => (isSplit() ? closePane() : runCommand('only', [])));
+   * 分屏时**不能**走 closeOtherBuffers（那会连另一个窗口的页面一起关掉）。
+   *
+   * `:only!` 必须能强关 —— 与 :q!/:close! 同一套 `!` 规则。这里原来只写了
+   * `() =>`，把解析层给的 `['!']` 整个丢掉了，于是「另一栏有未保存改动」时
+   * 用户**没有出口**：:only 被拦、:only! 也被拦（同一句 toast），
+   * 只能去点 tabline 的 × 。这正是 vim 里最该随手可用的逃生动作。 */
+  const onlyWin = (a) => (isSplit() ? closePane(bang(a)) : runCommand('only', []));
+  defineEx('only', onlyWin);
+  defineEx('only', onlyWin, 'on');
   defineEx('noh', () => runCommand('noh', []));
 
   /* ── 分屏（:vsplit / :split / :close）──────────────────────────

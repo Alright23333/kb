@@ -556,6 +556,30 @@ def rename_page(old_name: str, new_name: str) -> str:
             (old_name, new_name),
         )
         conn.execute("UPDATE pages SET name=? WHERE id=?", (new_name, page_id))
+        # Version history is keyed by page name, so move it along too —
+        # otherwise the page's own history disappears from the UI after a rename.
+        conn.execute(
+            "UPDATE page_versions SET page_name=? WHERE page_name=? COLLATE NOCASE",
+            (new_name, old_name),
+        )
+        # Rewrite the actual `[[..]]` text in every linking page.
+        # Previously only the refs index was updated: the pages still said
+        # `[[OldName]]` on disk, so the rename looked successful while every
+        # backlink was broken.
+        #
+        # ⚠️ 必须在下面那条 UPDATE refs **之前**取 source 行：那条 UPDATE 会把
+        # target_name 全改成新名，之后按旧名再查就是空集（第一版这么写废了，
+        # 逻辑齐全却一行没改）。
+        from parse import rewrite_links
+        src_rows = conn.execute(
+            """
+            SELECT DISTINCT p.id AS id, p.content AS content
+            FROM refs r JOIN pages p ON p.id = r.source_id
+            WHERE r.target_name = ? COLLATE NOCASE AND r.kind = 'link'
+            """,
+            (old_name,),
+        ).fetchall()
+
         # Only kind='link': a tag ref comes from the page *content* (#tag), not
         # from a page name. Rewriting tag refs here turned "#画画" into the
         # phantom tag "绘画-练习日志" when the page 画画 was renamed.
@@ -564,8 +588,23 @@ def rename_page(old_name: str, new_name: str) -> str:
             "AND kind='link'",
             (new_name, old_name),
         )
+
+        rewritten = 0
+        for src in src_rows:
+            new_content, n = rewrite_links(src["content"] or "", old_name, new_name)
+            if not n:
+                continue
+            conn.execute(
+                "UPDATE pages SET content=?, updated_at=datetime('now','localtime') "
+                "WHERE id=?",
+                (new_content, src["id"]),
+            )
+            _sync_refs(conn, src["id"], new_content)
+            rewritten += n
+
         conn.commit()
-        return f"Renamed '{old_name}' → '{new_name}'"
+        return (f"Renamed '{old_name}' → '{new_name}' "
+                f"(rewrote {rewritten} link(s) in {len(src_rows)} page(s))")
     except Exception as e:
         conn.rollback()
         return f"Error: {e}"

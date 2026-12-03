@@ -3533,6 +3533,183 @@ class TestGanttDragWriteBack(Base):
 
 
 # ══════════════════════════════════════════════════════════
+# 31b. 用户报的 `new_issue` 批次（2026-11-29）
+#
+# 五条里能复现的三条，每条都先在真浏览器里抓到现象、再定位根因：
+#   ① `[[` 补全：打了字又删回 `[[`，菜单不重弹
+#   ② 输入法候选框挡住补全弹窗（小狼毫的候选窗也在光标下方）
+#   ③ `:only!` 被拦（`defineEx('only', () => ...)` 把 `!` 参数丢了）
+# ══════════════════════════════════════════════════════════
+
+class TestWikilinkHint(Base):
+    """`[[` 补全：删回 `[[` 之后菜单必须重新弹出。"""
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+    PAGE = '__e2e-hint'
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(1200)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, 'placeholder'])
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+        finally:
+            super().tearDown()
+
+    HINT_JS = ("() => { const h = document.querySelector('.CodeMirror-hints');"
+               "  return h ? h.querySelectorAll('li').length : 0; }")
+
+    def _type_help(self, keys):
+        for k in keys:
+            self.page.keyboard.press(k)
+            self.page.wait_for_timeout(60)
+
+    def test_hint_reopens_after_deleting_back_to_brackets(self):
+        """用户原话：「打了两个字，菜单消失，此时删除刚才打的字到中括号前面，
+        菜单并不会重新出现」。
+
+        根因：`maybeComplete` 只认 `change.origin === '+input'`，
+        而退格/删除的 origin 是 `+delete` —— 文字被删掉了，
+        但「光标已经回到 `[[` 之后」这个事实没变，判定条件本来就是对的。
+        """
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2600)
+        self.page.evaluate('() => window.cm.focus()')
+        self.page.keyboard.press('i')
+        self.page.wait_for_timeout(200)
+
+        self._type_help(['[', '['])
+        self.page.wait_for_timeout(500)
+        self.assertGreater(self.page.evaluate(self.HINT_JS), 0,
+                           '输入 [[ 之后没弹补全')
+
+        self._type_help(['a', 'b'])
+        self.page.wait_for_timeout(400)
+
+        self.page.keyboard.press('Backspace')
+        self.page.keyboard.press('Backspace')
+        self.page.wait_for_timeout(600)
+        n = self.page.evaluate(self.HINT_JS)
+        self.assertGreater(n, 0,
+                           '删回 [[ 之后补全没有重新弹出（origin 判定漏了 +delete）')
+
+    def test_hint_does_not_sit_directly_below_cursor(self):
+        """输入法候选框默认也排在光标下方，弹窗贴在同一位置会被整个盖住。
+
+        判据不看「有没有开 IME」（浏览器在组字结束前根本不知道），
+        而是要求弹窗**不要**落在光标正下方那一小块里：
+        要么翻到上方，要么与光标留出足够间隙。
+        """
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2600)
+        # 撑出一个长文档，把光标放到屏幕中部 —— 真实写作时的位置
+        # 注意：这段 JS 里不能有真实换行 —— Playwright 会把整段当源码传，
+        # 字符串字面量里的 \n 必须写成转义形式。
+        self.page.evaluate(
+            '() => {'
+            '  const cm = window.cm;'
+            '  let t = "";'
+            '  for (let i = 0; i < 60; i++) t += "line " + i + " content here\\n";'
+            '  cm.setValue(t);'
+            '  cm.setCursor({line: 30, ch: 0});'
+            '  cm.scrollIntoView({line: 30, ch: 0}, 200);'
+            '}')
+        self.page.wait_for_timeout(400)
+        self.page.evaluate('() => window.cm.focus()')
+        self.page.keyboard.press('i')
+        self.page.wait_for_timeout(200)
+        self._type_help(['[', '['])
+        self.page.wait_for_timeout(900)
+
+        geo = self.page.evaluate("""() => {
+          const h = document.querySelector('.CodeMirror-hints');
+          if (!h) return {err: 'no hints'};
+          const b = h.getBoundingClientRect();
+          const c = window.cm.cursorCoords(window.cm.getCursor(), 'window');
+          return {hintBottom: b.bottom, hintTop: b.top, cursorTop: c.top,
+                  cursorBottom: c.bottom};
+        }""")
+        self.assertNotIn('err', geo, '没有弹出补全')
+        # 只要不「紧贴在光标下方」就算达标：翻到上方时 hint 在光标之上
+        gap = geo['cursorTop'] - geo['hintBottom']
+        self.assertGreater(gap, 8,
+                           '补全弹窗紧贴光标下方（gap=%s），会被输入法候选框盖住'
+                           % gap)
+
+
+class TestOnlyForce(Base):
+    """:only! 必须能强关分屏（与 :q!/:close! 同一套 `!` 规则）。"""
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+    PAGE = '__e2e-only-a'
+    PAGE2 = '__e2e-only-b'
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(1200)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(self.PURGE_JS, self.PAGE2)
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, 'aaa one\naaa two'])
+        self.page.evaluate(self.CREATE_JS, [self.PAGE2, 'bbb one\nbbb two'])
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            for n in (self.PAGE, self.PAGE2):
+                self.page.evaluate(self.PURGE_JS, n)
+        finally:
+            super().tearDown()
+
+    N_JS = '() => (window.panes || []).length'
+    TOAST_JS = '() => (document.getElementById("toast")||{}).textContent || ""'
+
+    def _ex(self, cmd, wait=900):
+        self.page.evaluate('() => window.cm && window.cm.focus()')
+        self.page.wait_for_timeout(120)
+        self.page.keyboard.press(':')
+        self.page.wait_for_timeout(280)
+        self.page.keyboard.type(cmd)
+        self.page.keyboard.press('Enter')
+        self.page.wait_for_timeout(wait)
+
+    def test_onlybang_closes_dirty_pane(self):
+        """脏的时候 :only 被拦是对的，但 :only! 必须有出口 ——
+        否则用户在分屏里改坏了东西就只能去点 ×。"""
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2600)
+        self._ex('vsplit ' + self.PAGE2, 1800)
+        self.assertEqual(self.page.evaluate(self.N_JS), 2)
+
+        # 把第二栏弄脏
+        self.page.evaluate('() => { const p = window.panes[1]; p.cm.focus(); }')
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.press('G')
+        self.page.keyboard.press('A')
+        self.page.keyboard.type('-dirty')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(400)
+
+        self._ex('only')
+        self.assertEqual(self.page.evaluate(self.N_JS), 2,
+                         '脏的时候 :only 不该关窗（会丢改动）')
+        self.assertIn('未保存', self.page.evaluate(self.TOAST_JS))
+
+        self._ex('only!')
+        self.assertEqual(self.page.evaluate(self.N_JS), 1,
+                         ':only! 必须能强关 —— 原来它与 :only 行为完全相同')
+
+
+# ══════════════════════════════════════════════════════════
 # 32. vim 语义差分（对真 nvim）
 #
 # 这一族的 bug 有个共同点：**没有一个是「抛异常」**，全都是「结果跟在
@@ -3584,6 +3761,16 @@ class TestVimDiffAgainstNvim(Base):
     ('abc def', 0, 0, '3l'), ('abc def', 0, 5, '3h'),
     # ── 搜索 ──
     ('abc def abc', 0, 0, '/abc\r'), ('abc def abc', 0, 0, '?\r'),
+    # ── operator + 搜索（落点必须取匹配起点，不能经过行边界 clamp） ──
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 0, 0, 'd/eta\r'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 0, 0, 'd/beta\r'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 4, 0, 'd?alpha\r'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 3, 0, 'd?alpha\r'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 4, 0, 'd?zeta\r'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 0, 2, 'd?lpha\r'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 0, 0, 'c/eta\rX\x1b'),
+    ('alpha\nbeta\ngamma\ndelta\nepsilon', 0, 0, 'y/beta\r'),
+    ('foo\nbar\nfoo', 0, 0, 'd*'),
     # ── 插入与追加 ──
     ('abc\ndef', 0, 1, 'iXX\x1b'), ('abc\ndef', 0, 1, 'aXX\x1b'),
     ('abc\ndef', 0, 1, 'AXX\x1b'), ('abc\ndef', 0, 1, 'IXX\x1b'),
@@ -3784,7 +3971,7 @@ class TestVimDiffAgainstNvim(Base):
             _shutil.rmtree(tmp, ignore_errors=True)
 
     def test_key_sequences_match_nvim(self):
-        """253 条按键序列跑下来，全文与光标都必须与 nvim 一致。
+        """262 条按键序列跑下来，全文与光标都必须与 nvim 一致。
 
         一条断言覆盖整张表：差哪一条会在消息里点名（文本 + 期望 + 实际），
         不让「改一条坏三条」悄悄过去。
