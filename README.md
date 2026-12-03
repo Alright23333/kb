@@ -721,7 +721,7 @@ static/vendor/
 - [x] 页面总数不受 `/api/pages` 的 500 上限影响（`/api/pages/count` + offset 分页）
 - [x] 分屏（`:vsplit` / `Ctrl-w v` / `Ctrl-w w` / `Ctrl-w c`，两栏各自独立的脏状态与撤销栈）
 - [x] 甘特图拖拽写回任务页（`on_date_change` → 只改 `start:` / `due:`，行变过就拒写）
-- [x] vim 语义差分（对真 nvim 0.12.2 跑 253 例按键序列，全文与光标全一致）
+- [x] vim 语义差分（对真 nvim 0.12.2 跑 281 例按键序列，全文与光标全一致）
 
 ### 待办
 

@@ -668,8 +668,40 @@ frappe-gantt 的 `on_date_change(task, newStart, newEnd)` 里后两个是
 - 起点列要夹到行内：nvim 的 `cursor()` 会夹，CodeMirror 的 `setCursor` 不会
 - 比缩进只能比**级数**（nvim 侧设 `expandtab shiftwidth=2 tabstop=2`）
 
-矩阵现在 253 例（`tests/test_frontend.py` 的 `TestVimDiffAgainstNvim` 内嵌同一张表，
+矩阵现在 **281 例**（`tests/test_frontend.py` 的 `TestVimDiffAgainstNvim` 内嵌同一张表，
 有 nvim 才跑）。**改 `vim.js` 之后先跑差分矩阵，再跑 e2e。**
+
+### 50. 「删一行」删的是**离开这一行的那个换行**，不是「进入下一行的那个」
+
+行级删除的区间直觉上写成 `(line,0) → (line+1,0)`，看着天经地义，实际会把两行粘死：
+
+```text
+'a\nb\nc'  删 (1,0)-(2,0)  → 删掉 'b\n'  →  'ac'      ← 两行粘死（数据损坏）
+'a\nb\nc'  删 (0,1)-(1,1)  → 删掉 '\nb'   →  'a\nc'    ← nvim 要这个
+```
+
+vim 的真实区间是「**上一行行尾**那个换行 +「这一整行的文字」，
+这一行末尾的换行**留着**（它变成新的行分隔符）。所以：
+
+```text
+anchor = (startLine-1, len(startLine-1))        // 首行例外：(0,0)
+head   = (endLine, len(endLine))                // 删到文末例外：(lastLine, len)
+```
+
+两条必须一起改，缺一条结果还是 `ac`：
+
+1. `makeCmSelection` 的 line 分支里 `head.ch = lineLength(head.line)` 会把
+   「下一行第 0 列」退化成「本行行尾」，少删一个换行 —— 但 operator-pending
+   **不能**去掉它，因为 `dd` 正好需要那个 `ch === 0`；去掉它视觉行模式又坏了。
+   正确判据是 `head.ch !== 0 || cm.state.vim.visualMode`。
+2. 光修第一条区间还是 `(line,0)→(line+1,0)`，仍得 `ac` —— 必须做上面那个规范化。
+
+视觉行模式落点比普通模式**高一行**，`2dd` 落 `startLine` 而不是 `endLine`。
+
+**这类 bug 的可怕之处是它不留痕迹**：磁盘上就是两段内容合成一段，
+`git diff` 看不出是哪一步干的，只有拿 nvim 并排比对才看得见。
+所以「行级删除」一族必须有固定回归例（`dd`/`2dd` 中间行、空行、首行、
+末行、单行文件、`dG`、`Vd`、`Vjd`、`VjrX`），全部写进差分表。
 
 两个**测试侧坑也会伪装成产品 bug**：Playwright 的 `press()` 只认按键名，
 `\x12` 之类别名要翻成 `Control+r`；用例之间不清「待决输入状态」，
