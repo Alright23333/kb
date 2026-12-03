@@ -3742,6 +3742,129 @@ class TestOnlyForce(Base):
 import shutil as _shutil
 
 
+# ══════════════════════════════════════════════════════════
+# 斜杠菜单（`/h1` `/list` `/code` …）
+# ══════════════════════════════════════════════════════════
+
+
+class TestSlashMenu(Base):
+    """编辑器里敲 `/h1` 出 `# `，而不是字面插入 `/h1`。
+
+    这条对应 kb-issue 里那句「现在**原样插入字面 `/h1`**」。
+    斜杠菜单是 show-hint 驱动的插件，所以断言要落在**编辑器的真实内容**
+    与光标上 —— 而不是「弹窗出现过」。弹窗只是手段。
+    """
+
+    PAGE = '__e2e-slash'
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+    EXISTS_JS = TestChineseInput.EXISTS_JS
+
+    RESET = """() => {
+      const cm = window.cm;
+      cm.setValue(''); cm.clearHistory(); cm.setCursor({line: 0, ch: 0});
+      cm.focus();
+      if (cm.state.vim && cm.state.vim.insertMode) CodeMirror.Vim.exitInsertMode(cm);
+      return true;
+    }"""
+    GET = """() => { const c = window.cm.getCursor();
+      return window.cm.getValue() + '\u0000' + c.line + ':' + c.ch; }"""
+    HINT_COUNT = """() => { const el = document.querySelector('.CodeMirror-hints');
+      return el ? el.querySelectorAll('li').length : 0; }"""
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(900)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, 'placeholder'])
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2400)
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+            self.assertEqual(self.page.evaluate(self.EXISTS_JS, self.PAGE), 404)
+        finally:
+            super().tearDown()
+
+    def _type_slash(self, word):
+        """进插入模式，敲 `/word`，返回弹窗候选数。"""
+        self.page.evaluate(self.RESET)
+        self.key('Escape', 'Escape')
+        self.page.wait_for_timeout(150)
+        self.key('i')
+        self.page.wait_for_timeout(250)
+        for ch in ['/'] + list(word):
+            self.key(ch)
+            self.page.wait_for_timeout(120)
+        self.page.wait_for_timeout(420)
+        return self.page.evaluate(self.HINT_COUNT)
+
+    def test_h1_becomes_heading_not_literal(self):
+        """`/h1` + Enter → 正文变成 `# `，光标在 `#` 之后。"""
+        n = self._type_slash('h1')
+        self.assertGreater(n, 0, '敲 /h1 没弹出斜杠菜单')
+        self.key('Enter')
+        self.page.wait_for_timeout(400)
+        text, cur = self.page.evaluate(self.GET).split('\u0000')
+        self.assertEqual(text, '# ', '`/h1` 应该变成 `# `，实际是 %r' % text)
+        self.assertEqual(cur, '0:2', '光标应落在 `# ` 之后，实际 %s' % cur)
+
+    def test_todo_inserts_checkbox(self):
+        """`/todo` → `- [ ] `（光标在方括号之后，可以直接打内容）。"""
+        n = self._type_slash('todo')
+        self.assertGreater(n, 0)
+        self.key('Enter')
+        self.page.wait_for_timeout(400)
+        text, cur = self.page.evaluate(self.GET).split('\u0000')
+        self.assertEqual(text, '- [ ] ', '`/todo` 应该变成 `- [ ] `，实际 %r' % text)
+        self.assertEqual(cur, '0:6')
+
+    def test_code_block_is_multiline(self):
+        """`/code` → 三行围栏块，光标在中间那个空行上（直接打字即内容）。"""
+        n = self._type_slash('code')
+        self.assertGreater(n, 0)
+        self.key('Enter')
+        self.page.wait_for_timeout(500)
+        text, cur = self.page.evaluate(self.GET).split('\u0000')
+        self.assertEqual(text, '```\n\n```', '`/code` 应该插入围栏块，实际 %r' % text)
+        self.assertEqual(cur, '1:0', '光标应落在中间空行，实际 %s' % cur)
+
+    def test_slash_inside_word_does_not_trigger(self):
+        """正文中间的 `/h1`（前面不是空白）不该弹 —— 否则路径、日期全被劫持。"""
+        self.page.evaluate(self.RESET)
+        self.page.evaluate("""() => { window.cm.setValue('abc'); window.cm.setCursor({line:0,ch:3}); }""")
+        self.key('Escape', 'Escape')
+        self.page.wait_for_timeout(150)
+        self.key('i')
+        self.page.wait_for_timeout(250)
+        for ch in ['/', 'h', '1']:
+            self.key(ch)
+            self.page.wait_for_timeout(120)
+        self.page.wait_for_timeout(420)
+        self.assertEqual(self.page.evaluate(self.HINT_COUNT), 0,
+                         '`abc/h1` 里的斜杠不该触发菜单')
+
+    def test_slash_inside_fence_does_not_trigger(self):
+        """围栏代码块里的 `/h1` 是字面内容，不该弹。"""
+        self.page.evaluate(self.RESET)
+        self.page.evaluate("""() => { window.cm.setValue('```'); window.cm.setCursor({line:1,ch:0}); }""")
+        self.key('Escape', 'Escape')
+        self.page.wait_for_timeout(150)
+        self.key('i')
+        self.page.wait_for_timeout(250)
+        for ch in ['/', 'h', '1']:
+            self.key(ch)
+            self.page.wait_for_timeout(120)
+        self.page.wait_for_timeout(420)
+        self.assertEqual(self.page.evaluate(self.HINT_COUNT), 0,
+                         '围栏块里的 `/h1` 不该触发菜单')
+
+
 @unittest.skipUnless(_shutil.which('nvim') or os.path.exists('/usr/sbin/nvim'),
                      '差分测试需要真 nvim 作为 oracle')
 class TestVimDiffAgainstNvim(Base):

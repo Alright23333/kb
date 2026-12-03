@@ -57,6 +57,21 @@ KB.spec([
     keys: [{ lhs: 'uH', desc: '手动触发补全' }],
   },
 
+  /* ── Markdown 斜杠菜单 ────────────────────────────────────
+   * 编辑器里敲 `/h1` `/list` `/code` 出对应的 Markdown 前缀。
+   * 与 hint 同为 show-hint 驱动，但触发条件更严（`/` 在正文里太常见）。
+   */
+  {
+    name: 'slash',
+    file: 'slash.js',
+    desc: 'Markdown 斜杠菜单（/h1 /list /code）',
+    priority: 49,
+    lazy: true,
+    ft: 'markdown',
+    event: 'editor',
+    cmd: 'slash',
+  },
+
   /* ── 目录 TOC ─────────────────────────────────────────────
    * 页面视图右侧浮一个目录；纯前端，读已渲染的 h1/h2/h3。
    */

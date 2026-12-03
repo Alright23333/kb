@@ -13,7 +13,7 @@
  * HTML/JS（这个坑踩过一次：app.js 改了但浏览器还在用缓存副本）。
  */
 const BASE = self.location.pathname.replace(/\/sw\.js$/, '');
-const VERSION = 'kb-shell-v21';   // 2026-11-29 分屏（外壳模板改了）
+const VERSION = 'kb-shell-v22';   // 2026-12-04 斜杠菜单（plugins/index.js 改了）
 
 const SHELL = [
   BASE + '/',
