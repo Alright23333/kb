@@ -1,0 +1,123 @@
+/* 命令面板（Ctrl+K）的样式。与主题变量对齐：只用 --bg* / --fg* / --line*，
+ * 不硬编码颜色，否则切 Catppuccin 四口味时会有一块不跟着变。 */
+.kb-palette {
+  position: fixed;
+  inset: 0;
+  z-index: 2200;
+  background: color-mix(in srgb, var(--bg-deep) 62%, transparent);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+}
+.kbp-panel {
+  width: min(660px, 92vw);
+  max-height: 68vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  box-shadow: 0 18px 48px color-mix(in srgb, #000 45%, transparent);
+  overflow: hidden;
+}
+.kbp-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 14px 16px;
+  font: inherit;
+  font-size: 1rem;
+  color: var(--fg);
+  background: var(--bg-deep);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  outline: none;
+}
+.kbp-input::placeholder { color: var(--fg-mute); }
+.kbp-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.kbp-tab {
+  font: inherit;
+  font-size: .82rem;
+  padding: 3px 10px;
+  color: var(--fg-dim);
+  background: transparent;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.kbp-tab-on {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.kbp-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.kbp-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 14px;
+  cursor: pointer;
+  border-left: 2px solid transparent;
+}
+.kbp-row:hover { background: var(--bg-deep); }
+.kbp-sel {
+  background: var(--bg-deep);
+  border-left-color: var(--accent);
+}
+.kbp-kind {
+  flex: none;
+  font-size: .68rem;
+  line-height: 1.6;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  color: var(--fg-mute);
+  border: 1px solid var(--line-soft);
+}
+.kbp-kind-page { color: var(--accent); border-color: var(--accent); }
+.kbp-name {
+  font-family: var(--mono);
+  font-size: .88rem;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kbp-desc {
+  margin-left: auto;
+  flex: none;
+  font-size: .78rem;
+  color: var(--fg-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 45%;
+}
+.kbp-empty {
+  padding: 22px 14px;
+  color: var(--fg-mute);
+  font-size: .88rem;
+  text-align: center;
+}
+.kbp-foot {
+  padding: 7px 14px;
+  font-size: .74rem;
+  color: var(--fg-mute);
+  border-top: 1px solid var(--line-soft);
+}
+
+/* 窄屏：面板占满宽度，顶部留白少一些（手机上 12vh 太靠下） */
+@media (max-width: 640px) {
+  .kb-palette { padding-top: 6vh; }
+  .kbp-panel { width: 96vw; max-height: 76dvh; }
+  .kbp-desc { display: none; }
+}

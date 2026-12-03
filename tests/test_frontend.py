@@ -3743,6 +3743,118 @@ import shutil as _shutil
 
 
 # ══════════════════════════════════════════════════════════
+# 命令面板（Ctrl+K）
+# ══════════════════════════════════════════════════════════
+
+
+class TestCommandPalette(Base):
+    """Ctrl+K 弹出「模糊匹配页名 + 命令」的浮层。
+
+    对应 kb-issue 里那条：「命令面板 Ctrl+K | 想做「模糊匹配页名 +
+    命令」的一个浮层。现在只能用 `gf` 和 ex 命令」。
+
+    断言落在**行为**上：面板真的出现、真的能筛、回车真的跳转、
+    Esc 真的关掉并把背景滚动还回来。只断言「有个元素」是自欺欺人。
+    """
+
+    def setUp(self):
+        super().setUp()
+        # 面板是全局的（Ctrl+K 在哪儿都能开），但首页最干净：
+        # 没有编辑器抢焦点，也没有 page 视图的滚动位置干扰。
+        self.page.goto(URL + '/', wait_until='networkidle')
+        self.page.wait_for_timeout(1500)
+
+    OPEN_JS = """() => {
+      const b = document.querySelector('.kb-palette');
+      if (!b) return null;
+      return {
+        rows: [...b.querySelectorAll('.kbp-row')]
+          .map(r => r.querySelector('.kbp-name').textContent),
+        focus: document.activeElement && document.activeElement.className,
+        overflow: document.body.style.overflow,
+        tab: (b.querySelector('.kbp-tab-on') || {}).textContent || null,
+      };
+    }"""
+
+    def _open(self):
+        self.page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        self.page.wait_for_timeout(200)
+        self.page.keyboard.down('Control')
+        self.page.keyboard.press('k')
+        self.page.keyboard.up('Control')
+        self.page.wait_for_timeout(900)
+
+    def test_ctrl_k_opens_palette_with_focused_input(self):
+        """Ctrl+K 弹出面板、焦点落在搜索框、背景滚动被锁。"""
+        self._open()
+        st = self.page.evaluate(self.OPEN_JS)
+        self.assertIsNotNone(st, 'Ctrl+K 没有弹出命令面板')
+        self.assertGreater(len(st['rows']), 0, '面板里一个候选都没有')
+        self.assertIn('kbp-input', st['focus'], '焦点应该落在搜索框，实际 %s' % st['focus'])
+        self.assertEqual(st['overflow'], 'hidden',
+                         '浮层打开时必须锁背景滚动（触屏上不锁会跟着滚）')
+
+    def test_fuzzy_filters_pages(self):
+        """输入片段能筛出页面（不是只筛命令）。"""
+        self._open()
+        self.assertTrue(self.page.evaluate(self.OPEN_JS), '面板没开')
+        self.page.keyboard.type('kb-done', delay=90)
+        self.page.wait_for_timeout(600)
+        rows = self.page.evaluate(self.OPEN_JS)['rows']
+        self.assertIn('kb-done', rows, '搜 kb-done 应该筛出这一页，实际 %r' % rows[:6])
+
+    def test_enter_navigates_to_selected_page(self):
+        """选中页面回车 → 真的跳到 /page/<名字>。
+
+        ⚠️ 这里踩过一个坑：`navigate()` 的签名是 `(target, arg)`，
+        第一个参数是 **target 类型**不是路径。传 `'/page/x'` 会掉到 default
+        分支当页面名去查 —— 面板关了、页面没跳，看起来像「回车没反应」。
+        """
+        self._open()
+        self.page.keyboard.type('kb-issue', delay=80)
+        self.page.wait_for_timeout(600)
+        rows = self.page.evaluate(self.OPEN_JS)['rows']
+        self.assertEqual(rows[0], 'kb-issue', '首候选应该精确命中 kb-issue，实际 %r' % rows[:3])
+        self.page.keyboard.press('Enter')
+        self.page.wait_for_timeout(1600)
+        self.assertEqual(self.page.evaluate("() => !!document.querySelector('.kb-palette')"), False,
+                         '执行后面板应该关掉')
+        path = self.page.evaluate("() => location.pathname")
+        self.assertIn('/page/kb-issue', path,
+                      '回车应该跳到 kb-issue 页，实际停在 %s' % path)
+
+    def test_escape_closes_and_restores_scroll(self):
+        """Esc 关闭，并把 body 的 overflow 还原（否则页面从此不能滚）。"""
+        self._open()
+        self.assertTrue(self.page.evaluate(self.OPEN_JS), '面板没开')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate("() => !!document.querySelector('.kb-palette')"), False)
+        self.assertEqual(self.page.evaluate("() => document.body.style.overflow"), '',
+                         '关闭后没有还原 body 滚动')
+
+    def test_click_outside_closes(self):
+        """触屏没有 Esc —— 点浮层外面必须能关。"""
+        self._open()
+        self.assertTrue(self.page.evaluate(self.OPEN_JS), '面板没开')
+        self.page.mouse.click(20, 20)
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate("() => !!document.querySelector('.kb-palette')"), False,
+                         '点浮层外面没能关掉（触屏上就没有出口了）')
+
+    def test_tab_cycles_groups(self):
+        """Tab 循环「全部 → 页面 → 命令」。"""
+        self._open()
+        groups = []
+        for _ in range(3):
+            self.page.keyboard.press('Tab')
+            self.page.wait_for_timeout(350)
+            groups.append(self.page.evaluate(self.OPEN_JS)['tab'])
+        self.assertEqual(groups, ['页面', '命令', '全部'],
+                         'Tab 分组循环不对：%r' % groups)
+
+
+# ══════════════════════════════════════════════════════════
 # 斜杠菜单（`/h1` `/list` `/code` …）
 # ══════════════════════════════════════════════════════════
 

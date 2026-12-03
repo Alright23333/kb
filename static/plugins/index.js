@@ -121,6 +121,22 @@ KB.spec([
     opts: { max: 8 },
   },
 
+  /* ── 命令面板 ─────────────────────────────────────────────
+   * `Ctrl+K` 弹出「模糊匹配页名 + 命令」的浮层（相当于 telescope）。
+   * 必须**常驻**：靠 document 上的 capture 监听器拦键，懒加载的话
+   * 没人触发它，等于没装。文件不大。
+   */
+  {
+    name: 'palette',
+    file: 'palette.js',
+    desc: '命令面板（Ctrl+K）',
+    priority: 68,
+    lazy: false,
+    cmd: 'palette',
+    keys: [{ lhs: 'uK', desc: '命令面板' }],
+    opts: { max: 60 },
+  },
+
   /* ── 插件管理面板（同 :Lazy）────────────────────────────── */
   {
     name: 'manager',
