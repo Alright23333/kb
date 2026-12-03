@@ -1440,6 +1440,13 @@ function initVim$1(CodeMirror) {
       processMotion: function(cm, vim, command) {
         vim.inputState.motion = command.motion;
         vim.inputState.motionArgs = copyArgs(command.motionArgs);
+        /* 把 motion 名带进 motionArgs —— evalInput 里 inputState.motion 已被
+         * 清空，operator 分支拿不到它。段落 motion 的「排他行级化」规则只
+         * 对 `}`/`{` 适用，不带上名字就会把 `d0`/`d^`/`cw` 也当成段落运动、
+         * 整篇删光。 */
+        if (vim.inputState.motionArgs) {
+          vim.inputState.motionArgs.motionName = command.motion;
+        }
         this.evalInput(cm, vim);
       },
       processOperator: function(cm, vim, command) {
@@ -1878,9 +1885,113 @@ function initVim$1(CodeMirror) {
               curEnd = tmp;
             }
             linewise = motionArgs.linewise || operatorArgs.linewise;
+            /* ── vim 的「排他 motion 行级化」规则（:help exclusive-linewise）──
+             *
+             * 「当排他(characterwise exclusive) motion 的终点落在某个真空行
+             * 的行首，且起点位于它所在行的首个非空白字符（含行首缩进）上时，
+             * 该 motion 按行级(linewise)处理。」
+             *
+             * 这一条我们从来没实现过，于是 kb-issue 里记的「`d}` 落点差一行」
+             * 其实就是「`d}` 少删了整整一段」。用真 nvim 0.12.2 实测
+             * （`getregtype('"')` 读寄存器标志）把判据钉死：
+             *
+             *   文档 A1|A2|A3|_|B1|B2|_|_|C1|C2（无缩进）
+             *     y} @1:0（行首）   → regtype=V  内容 'A2<NL>A3<NL>'
+             *     y} @1:1（行内）   → regtype=v  内容 '2<NL>A3'
+             *     y} @1:2（行尾）   → regtype=v
+             *     y} @4:0           → regtype=V  内容 'B2<NL>'
+             *     y} @8:0（末尾无空行）→ regtype=v
+             *
+             *   缩进文档（首非空白 = 缩进宽度 N）
+             *     缩进 2：ch 0/1/2 → V，ch 3/4 → v
+             *     缩进 0：ch 0     → V，ch 1/2 → v
+             *     缩进 4：ch 0..4  → V
+             *   即判据是 `ch <= 首个非空白`，**不是** ==（官方帮助写的「位于
+             *   首个非空白字符上」比实测严格，以实测为准）。
+             *
+             * 关键的第二层：`d}` 删的区间是 **[起点行, `}` 的落点行)** ——
+             * **不含**那个落点的空行。`d}` 从 `A2` 切走的是 A2,A3（不是
+             * A2,A3,空行），从空行本身切走的是「该空行 + 后面一整段」。
+             * 所以这里要把 `curEnd` 收回一行，让后面的 `expandSelectionToLine`
+             * （它会把 `curEnd.line++`）正好落在落点行的前一行。
+             *
+             * 少收这一行，`d}` 就会多删掉那个空行 —— 实测 54 例里 48 例
+             * 都是这个偏差引起的。 */
+            /* 只对**段落 motion** 适用。判据是 motion 名，不是「看起来像向前」：
+             * `d0`/`d^`/`ck`/`dw` 这些也能产生「终点在行首、起点在行首缩进内」
+             * 的形状，但它们根本不是段落运动，套上行级化会把整篇删光
+             * （实测一口气坏掉 5 个既有用例，全是这两种形状）。
+             * vim 的帮助把这条规则写在 motion.txt 的段落小节里，本就只
+             * 针对 `}`/`{`（以及 `dap` 之类的段落对象）。 */
+            if (!linewise && !motionArgs.inclusive && !motionArgs.kbSearch &&
+                motionArgs.motionName === 'moveByParagraph') {
+              var kbTarget = findParagraph(cm, curStart, motionArgs.repeat, 1, false);
+              /* 两种命中形状：
+               *  ① 终点落在某个**真空行**的行首 —— 段落边界；
+               *  ② `}` 一路走到**文件末尾**（落点是末行的最后一个字符）。
+               * 第二种同样按行级处理（nvim 实测：从末段之前的空行出发
+               * `d}` 会把后面全部删光、regtype=V），因为「删到末尾」在
+               * 行级语义下就是删掉起点行到文件末尾的所有整行。
+               *
+               * 只判 ① 的话，末尾那一整段会被当成字符级 motion，
+               * 于是只删掉末行的第一个字符（'A1|A2|A3||B1|B2|2' 这种
+               * 只剩半个字符的碎片）。 */
+              /* 「一整段都在末尾」也按行级处理 —— 判据是 `}` 的落点在
+               * **末行的最后一个字符**（ch > 0），此时「删到末尾」在行级
+               * 语义下就是删掉起点行到文件末尾的所有整行。写日记时很常见
+               * （最后一整段后面没有空行、直接是文件结尾）。
+               *
+               * 注意 `kbTarget.line > curStart.line` 是**必须**的：单行文档
+               * 里 `}` 原地不动（落点就是起点行），那不是段落运动，不能
+               * 按行级处理 —— 否则 `diw`/`dw`/`ck` 这些在同一行内的 operator
+               * 全会被误判成删整行（实测这一版一口气坏掉十几个用例）。 */
+              var kbHit = kbTarget && kbTarget.line > curStart.line &&
+                          curStart.ch <= findFirstNonWhiteSpaceCharacter(cm.getLine(curStart.line)) &&
+                          (cm.getLine(kbTarget.line) === '' ||
+                           (kbTarget.line === cm.lastLine() && kbTarget.ch > 0));
+              if (kbTarget && kbHit) {
+                linewise = true;
+                motionArgs.linewise = true;
+                /* 收回「落点那一行」：真正的被删区间是 [起点行, 落点行)，
+                 * 不含落点那个空行。expandSelectionToLine 会把 curEnd.line++
+                 * 补回来，所以这里**必须**先减一（不能省）。
+                 * 从空行本身出发时 kbTarget.line-1 就是它自己，于是它照样
+                 * 被删、后面那段也被删光 —— 与 nvim 一致。 */
+                operatorArgs.kbExclEndLine = kbTarget.line;
+                operatorArgs.kbExclAtEof = (kbTarget.line === cm.lastLine() && kbTarget.ch > 0);
+                curEnd = new Pos(kbTarget.line - 1, curEnd.ch);
+              }
+            }
             if (linewise) {
+              /* 「排他 motion 行级化」删到的是 **[起点行, 落点行)** ——
+               * 不含落点那个空行。expandSelectionToLine 会把 curEnd.line++，
+               * 所以这里先把 curEnd 收到落点行的**前一行**。
+               *
+               * 实测（文档 A1|A2|A3|_|B1|B2|_|_|C1|C2，`d}` 从 A2 行首）：
+               *   nvim  → 'A1||B1|B2|...'   A2,A3 被删，那个空行留着
+               *   少收一行 → 'A1|B1|B2|...' 空行也被删了（原先的偏差）
+               * 从空行本身出发时收回的是它自己（`q = p`），于是它照样被删，
+               * 而后面那一整段也被删光 —— 与 nvim 的 'A1|A2|A3|' 一致。 */
               // Expand selection to entire line.
               expandSelectionToLine(cm, curStart, curEnd);
+              /* 强制行级化（`d}`/`y}`）的落点落在**末行**时，`d}` 吃到文件
+               * 末尾（nvim 实测 'A1|A2|A3||B1|B2' → 从空行出发剩 6 行）。
+               * 但 expandSelectionToLine 把终点设成 (末行+1, 0)，delete 的
+               * 行级分支会走 `endLine >= lastLine` → 收到「末行行尾」，
+               * 只删掉该行文字、把它的行首字符留成 '2' 这种碎片。
+               * 所以这里把终点直接收到 (末行, 行长)，语义是「删到本行末尾
+               * 的换行，即文件末尾」。 */
+              if (operatorArgs.kbExclAtEof ||
+                  (operatorArgs.kbExclEndLine !== undefined &&
+                   (operatorArgs.kbExclEndLine > cm.lastLine() ||
+                    curEnd.line > cm.lastLine()))) {
+                /* 落点已越出文档（`}` 走到文件末尾）—— 语义是「删到文件末尾」。
+                 * 给一个跨到末行之后行首的区间：delete 的行级分支会把它当作
+                 * 「最后一个被删行 + 1」、并把末行整行（含行首字符）删掉。
+                 * 早先给 (lastLine, len) 会被误判成「只删末行文字」，
+                 * 于是末尾留个 '2' 这种碎片。 */
+                curEnd = new Pos(cm.lastLine() + 1, 0);
+              }
             } else if (motionArgs.forward && !motionArgs.kbSearch) {
               // Clip to trailing newlines only if the motion goes forward.
               // 搜索 motion 不参与（见 processSearch 里的 kbSearch 注释）。
@@ -4455,9 +4566,27 @@ function initVim$1(CodeMirror) {
         return !isEmpty(i) && isEmpty(i + dir);
       }
       if (dir) {
+        var hitEnd = false;
         while (min <= i && i <= max && repeat > 0) {
           if (isBoundary(i, dir)) { repeat--; }
           i += dir;
+          if (i > max) { hitEnd = true; }
+        }
+        /* 走到缓冲区末尾：vim 的 `}` 落在**最后一个字符**上，不是最后一行的
+         * 第 0 列。原先一律返回 `new Pos(i, 0)`，于是文档里没有末尾空行时
+         * 我们停在末行行首、nvim 停在末行最后一个字符 —— 光标的列就差了。
+         *
+         * nvim 0.12.2 实测（`}` 从 1:0 出发）：
+         *   'A1|A2|C2   '（末行 3 个尾随空格）→ 2:4   ← 最后一个字符
+         *   'A1|A2|C2|   '（末行是空白行）    → 3:2   ← 最后一个字符
+         *   'A1|A2|C2|'  （末行是真空行）     → 3:0   ← max(0, len-1) 正好 0
+         *   'A1|C2'                          → 1:1
+         *   'C2'                             → 0:1
+         *
+         * 只有**走到末尾**才这样；中途命中边界仍然是落点行的第 0 列。 */
+        if (hitEnd) {
+          var lastLen = lineLength(cm, max);
+          return new Pos(max, Math.max(0, lastLen - 1));
         }
         return new Pos(i, 0);
       }

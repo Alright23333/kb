@@ -4143,6 +4143,45 @@ class TestVimDiffAgainstNvim(Base):
     ('abc\ndef\nghi', 1, 0, 'gJ'),
     # ── 撤销/重做（在同一个编辑之后） ──
     ('abc\ndef', 0, 0, 'ddu'), ('abc\ndef', 0, 0, 'dd\x12u'),
+    # ── 段落运动与「排他 motion 行级化」（:help exclusive-linewise）──
+    # 这是 kb-issue 里记的「d} 落点差一行」。真根因是这条规则从未实现：
+    # 终点落在真空行行首、且起点在行首缩进内时，operator 按行级处理，
+    # 删掉的是 **[起点行, 落点行)** —— 不含落点那个空行。
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 0, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 1, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 1, 1, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 2, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 3, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 4, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 5, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 6, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 7, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 8, 0, 'd}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 0, 0, 'y}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 1, 0, 'y}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 3, 0, 'y}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 1, 0, 'c}X\x1b'),
+    # 缩进行：判据是 ch <= 首个非空白（实测 0/1/2 → 行级，3/4 → 字符级）
+    ('  A1\n  A2\n  A3\n\n  B1\n  B2\n\n\n  C1\n  C2', 1, 0, 'd}'),
+    ('  A1\n  A2\n  A3\n\n  B1\n  B2\n\n\n  C1\n  C2', 1, 1, 'd}'),
+    ('  A1\n  A2\n  A3\n\n  B1\n  B2\n\n\n  C1\n  C2', 1, 2, 'd}'),
+    ('  A1\n  A2\n  A3\n\n  B1\n  B2\n\n\n  C1\n  C2', 1, 3, 'd}'),
+    ('  A1\n  A2\n  A3\n\n  B1\n  B2\n\n\n  C1\n  C2', 3, 0, 'd}'),
+    ('  A1\n  A2\n  A3\n\n  B1\n  B2\n\n\n  C1\n  C2', 4, 2, 'd}'),
+    # 只有空白的「空行」不算段落边界（isBoundary 看行是否为空）
+    ('  A1\n  A2\n  A3\n  \n  B1\n  B2\n  \n  \n  C1\n  C2', 1, 0, 'd}'),
+    ('  A1\n  A2\n  A3\n  \n  B1\n  B2\n  \n  \n  C1\n  C2', 1, 2, 'y}'),
+    # 计数
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 0, 0, '2d}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 0, 0, 'd2}'),
+    # 纯 motion：走到文件末尾时落在**最后一个字符**上（不是末行行首）
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 0, 0, '}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 6, 0, '}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 8, 0, '}'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 3, 0, '}'),
+    # 反方向不受影响（回归保护）
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 8, 0, '{'),
+    ('A1\nA2\nA3\n\nB1\nB2\n\n\nC1\nC2', 6, 0, '{'),
     # ── 视觉模式 ──
     ('abc\ndef\nghi', 0, 0, 'Vjd'), ('abc\ndef\nghi', 0, 0, 'vjd'),
     ('abc\ndef\nghi', 0, 0, 'Vj>'), ('abc\ndef\nghi', 0, 0, 'vllcX\x1b'),
