@@ -25,7 +25,7 @@ li.CodeMirror-hint-active {
    用户看到的是「看不到候选、只能盲敲」。
 
    两条缓解（都是纯 CSS/布局，不改 show-hint 的行为）：
-   1. 弹窗的「上方空间」优先：JS 侧已经在靠近底部时翻到上方（见 hint.js
+   1. 弹窗的「上方空间」优先：JS 侧永远优先往光标上方放（见 hint.js
       的 placeHints），这里保证翻上去之后不会被裁掉。
    2. 与光标之间留出候选框的高度，别紧贴 —— 紧贴时视觉上和 IME 混在一起，
       看起来像是自己的候选。 */
@@ -36,4 +36,11 @@ li.CodeMirror-hint-active {
 .CodeMirror-hints.kb-hint-above {
   margin-top: 0 !important;
   margin-bottom: 6px !important;
+}
+/* 落在下方时**绝对不要留 margin** —— JS 已经按 IME_GAP(28px) 把
+ * top 算好了，CSS 再叠 6px 会让间隙变 34px，而我量过的目标是 28。
+ * 更要紧的是：margin 会把盒子整体下移，等于又贴近 IME 一点。 */
+.CodeMirror-hints.kb-hint-below {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
 }

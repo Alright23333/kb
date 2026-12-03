@@ -105,9 +105,49 @@ KB.define('hint', (api, opts) => {
     }
   }
 
-  /* 弹窗与光标之间的间隙：约等于一行文字的高度，
-   * 让「弹窗」「光标/输入法候选」在视觉上分得开。 */
-  const IME_GAP = 28;
+  /* 弹窗与光标之间的间隙 = **一行中文输入法候选窗的高度**。
+   *
+   * 28px 是按「一行文字 + 少量呼吸」估的，实测偏小：小狼毫（Weasel）的
+   * 单行候选窗含边距约 32~34px，28px 时弹窗上边缘会探进候选窗底部一点，
+   * 表现为「候选字和链接提示叠在一起」。取 36px 留出余量。
+   *
+   * 这个值同时决定「上方要留多少才翻上去」（spaceAbove >= hintH + IME_GAP），
+   * 所以不宜盲目加大 —— 加太多会让更多场景放弃翻页、改为向下推。 */
+  const IME_GAP = 36;
+
+  /* 求出弹窗该落在哪里。返回 {top, above, height}。
+   *
+   * 三种情形，**判据都是「躲开光标下方那块 IME 区」**：
+   *   ① 上方放得下整个弹窗 → 翻到上方（最理想，下方全留给 IME）
+   *   ② 上方放不下（光标贴着视口顶，比如在第一行敲 `[[`）→ **往下推开**
+   *      到光标下方 IME_GAP 之外，必要时把高度压到剩余空间
+   *   ③ 上下都紧（超小屏）→ 仍然下方，但至少不贴着光标
+   *
+   * 早先这里只有 ①，情形 ② 直接 `return true` 保持原位 —— 于是弹窗
+   * 稳稳贴在光标正下方 6px 处，正是输入法候选窗的位置。用户在第一行
+   * 敲 `[[` 时（写日记最常见的位置）必然被挡，等于这个功能废了。
+   */
+  function desiredTop(coords, hintH, vh) {
+    const top = coords.top;
+    const curBottom = coords.bottom;
+    const spaceAbove = Math.round(top - 2);          // 光标上方可用高度（不含间隙）
+    const usableAbove = Math.round(spaceAbove - IME_GAP);
+    if (usableAbove >= hintH) {
+      /* ① 上方完整放得下 —— 最理想：弹窗在上、IME 在下，互不干扰 */
+      return { top: Math.max(0, Math.round(top - hintH - IME_GAP)), above: true, height: 0 };
+    }
+    if (usableAbove >= 48) {
+      /* ② 上方放不下整个，但**够压出 3 行左右** —— 压缩后翻上去。
+       * 「可选行少」远好过「被 IME 完全挡住」：少可以选择和滚动，
+       * 挡住就是看不见。光标在第一行敲 `[[` 时走这条（写日记的常态位置）。 */
+      return { top: Math.max(0, Math.round(top - usableAbove - IME_GAP)), above: true,
+               height: usableAbove };
+    }
+    /* ③ 上方几乎没空间（光标贴着视口顶）—— 只能放下面，但一定推开 IME 的高度 */
+    const wantTop = Math.round(curBottom + IME_GAP);
+    const remain = Math.round(vh - wantTop - 4);
+    return { top: wantTop, above: false, height: remain > 60 ? Math.min(hintH, remain) : hintH };
+  }
 
   /* 把补全弹窗翻到光标上方，给输入法候选框腾出下方空间。
    *
@@ -129,15 +169,26 @@ KB.define('hint', (api, opts) => {
       // 太早改会被它后一次赋值覆盖 —— 等它先落到某个 top 上再动手。
       const box = hints.getBoundingClientRect();
       const coords = c.cursorCoords(c.getCursor(), 'window');
-      const top = coords.top;
-      const need = box.height + IME_GAP;
-      if (top < need) return true;            // 上方不够：维持原状，别再来回改
-      const want = Math.max(0, Math.round(top - box.height - IME_GAP));
-      if (Math.abs(box.top - want) < 2 && hints.classList.contains('kb-hint-above')) {
+      const vh = window.innerHeight;
+      const want = desiredTop(coords, box.height, vh);
+      if (Math.abs(box.top - want.top) < 2 &&
+          hints.classList.contains(want.above ? 'kb-hint-above' : 'kb-hint-below')) {
         return true;                          // 已经在目标位置
       }
-      hints.style.top = want + 'px';
-      hints.classList.add('kb-hint-above');
+      hints.style.top = want.top + 'px';
+      /* 高度也要跟着改：上方空间不够时压矮，否则最后几项被裁掉、
+       * 用户翻不到。
+       *
+       * ⚠️ 必须用 `setProperty(..., 'important')`：`hint.css` 里有
+       * `.CodeMirror-hints { max-height: 16em !important }`，而带
+       * `!important` 的 CSS 声明会**压过普通的 inline style**。第一版
+       * 直接写 `style.maxHeight = ...` 完全无效 —— 弹窗仍按 200px 渲染，
+       * 压矮后的 top 就把它自己推到光标上方，覆盖住光标和上下文。
+       * 表现是「`[[` 补全弹窗盖住了正在写的那一行」。 */
+      if (want.height) hints.style.setProperty('max-height', want.height + 'px', 'important');
+      else hints.style.removeProperty('max-height');
+      hints.classList.toggle('kb-hint-above', want.above);
+      hints.classList.toggle('kb-hint-below', !want.above);
       return true;
     };
     /* 弹窗由 show-hint 在**两次** setTimeout 之后才定位（先 append、

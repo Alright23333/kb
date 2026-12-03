@@ -88,6 +88,11 @@ vendor 加载（`document.write`，base 前缀先算）。**没有任何应用�
   不要在 JS 里逐元素写 inline style —— 后渲染的卡片会漏、切主题会残留
 - **不要新增 `@media (prefers-color-scheme)` 的第二套变量**：媒体查询块
   特异性 (0,2,0) 会静默压过用户显式选择的 `[data-scheme]`（(0,1,0)）
+- **带 `!important` 的 CSS 声明会压过普通 inline style**。`hint.css` 里
+  `.CodeMirror-hints { max-height: 16em !important }`，于是
+  `hints.style.maxHeight = '72px'` **完全无效** —— 弹窗仍按 200px 渲染。
+  要改就得 `setProperty('max-height', v, 'important')`。
+  症状很有迷惑性：top 已经算对了，但元素比预期高，于是它的下缘压过光标。
 - **懒加载插件的 `event` 钩子收到的是 payload 对象，不是 cm 本身**。
   `KB.trigger('editor', { cm: c })` 传的是 `{cm}`；直接把入参当编辑器用会
   报 `editor.on is not a function`，插件的补挂流程整个被打断 ——

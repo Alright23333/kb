@@ -3743,6 +3743,110 @@ import shutil as _shutil
 
 
 # ══════════════════════════════════════════════════════════
+# [[ 补全弹窗的几何：必须躲开输入法候选区
+# ══════════════════════════════════════════════════════════
+
+
+class TestHintGeometry(Base):
+    """`[[` 补全弹窗绝不能贴在光标正下方 —— 那里是中文输入法候选窗。
+
+    用户原话：「小狼毫的候选字框会把页面链接提示给挡住导致无法使用」。
+
+    这条测试锁的是**几何契约**，不是「翻上去过」：
+    · 弹窗在光标上方 → 二者间隙 ≥ 30px（IME_GAP 是 36，留点浮点余量）
+    · 弹窗在光标下方 → 同样 ≥ 30px
+    **任何一种情况都不许贴脸**。光标在第一行时上方只有 64px，翻不上去，
+    于是必须往下推开 36px —— 这条路径原先直接 `return true` 什么都不做，
+    弹窗稳稳贴在光标下 6px，正好被 IME 盖住。
+    """
+
+    PAGE = '__e2e-hintgeo'
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+
+    GEO = """() => {
+      if (!window.cm) return {err: 'no cm'};
+      const el = document.querySelector('.CodeMirror-hints');
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      const c = window.cm.cursorCoords(window.cm.getCursor(), 'window');
+      return { top: b.top, bot: b.bottom, h: b.height,
+               curTop: c.top, curBot: c.bottom, vh: window.innerHeight,
+               above: el.classList.contains('kb-hint-above'),
+               gapAbove: c.top - b.bottom, gapBelow: b.top - c.bottom,
+               n: el.querySelectorAll('li').length }; }"""
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(900)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, '\n'.join('行 %d' % i for i in range(1, 41))])
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2300)
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+        finally:
+            super().tearDown()
+
+    def _popup_at(self, line):
+        """把光标放到 line，敲 `[[`，返回弹窗几何（没弹则 None）。"""
+        self.page.evaluate("""(l) => { const cm = window.cm;
+          cm.setCursor({line: l, ch: 0}); cm.focus(); }""", line)
+        self.page.wait_for_timeout(260)
+        self.page.keyboard.press('i')
+        self.page.wait_for_timeout(140)
+        self.page.keyboard.type('の')          # 先来一次 change，确保 inputRead 生效
+        self.page.wait_for_timeout(160)
+        self.page.keyboard.type('[[')
+        self.page.wait_for_timeout(760)
+        return self.page.evaluate(self.GEO)
+
+    def _assert_avoids_ime(self, line, g):
+        self.assertIsNotNone(g, '第 %d 行敲 [[ 没弹出补全' % line)
+        if g['above']:
+            self.assertGreaterEqual(g['gapAbove'], 30,
+                                    '第 %d 行：弹窗在光标上方但只隔 %.0fpx（要 ≥30）' % (line, g['gapAbove']))
+        else:
+            self.assertGreaterEqual(g['gapBelow'], 30,
+                                    '第 %d 行：弹窗贴在光标下方 %.0fpx 处 —— 正是 IME 候选窗的位置'
+                                    % (line, g['gapBelow']))
+        # 不许超出视口
+        self.assertGreaterEqual(g['top'], -1, '第 %d 行：弹窗顶部跑到视口外' % line)
+
+    def test_first_line_pushes_popup_down_past_ime(self):
+        """第一行（写日记的常态位置）上方只有 ~64px，必须往下推开 ≥30px。"""
+        g = self._popup_at(0)
+        self._assert_avoids_ime(0, g)
+        self.assertFalse(g['above'], '第一行上方放得下 200px 弹窗是不可能的，不该标 above')
+
+    def test_middle_line_flips_above(self):
+        """页面中部有足够上方空间 → 翻到上方，下方全留给 IME。"""
+        g = self._popup_at(20)
+        self._assert_avoids_ime(20, g)
+        self.assertTrue(g['above'], '中部应该翻到上方，实际仍在下方')
+
+    def test_near_top_shrinks_and_flips(self):
+        """光标在 110px 处：整块放不下但能压出 3 行 → 压矮后翻上去。
+
+        ⚠️ 这里踩过：`hint.css` 的 `max-height: 16em !important` 会压过
+        普通 inline style，`style.maxHeight = ...` 完全无效 —— 弹窗仍按
+        200px 渲染，压矮后的 top 反而把它推到光标上方、盖住正在写的那一行。
+        必须 `setProperty('max-height', v, 'important')`。
+        """
+        g = self._popup_at(2)
+        self._assert_avoids_ime(2, g)
+        self.assertTrue(g['above'], '第 2 行应该压矮后翻到上方')
+        self.assertLess(g['h'], 130,
+                        '上方只够 ~76px 时弹窗必须压矮，实际高度 %.0fpx' % g['h'])
+
+
+# ══════════════════════════════════════════════════════════
 # 命令面板（Ctrl+K）
 # ══════════════════════════════════════════════════════════
 
