@@ -2443,7 +2443,14 @@ function initVim$1(CodeMirror) {
             var endLine = head.ch === 0 ? head.line - 1 : head.line;
             if (endLine > lastLine) endLine = lastLine;
             if (startLine > lastLine) startLine = lastLine;
-            kbEndLine = endLine;
+            /* 光标落点：普通模式落在 startLine（被删区间的**第一行**在删除后
+             * 对应的位置），视觉模式落在一行之上（anchor 已经在前一行行尾）。
+             * nvim 实测：
+             *   ['a','b','c','d','e'] @1 2dd → 内容 ['a','d','e']，光标 1:0（'d'）
+             *   ['a','','b']          @1 dd  → 内容 ['a','b']    ，光标 1:0（'b'）
+             *   ['abc','def']         @1 Vjd → 内容 ['abc']      ，光标 0:0
+             * 早先一律用 endLine，2dd 就落到 2:0（少一行）。 */
+            kbEndLine = (cm.state.vim && cm.state.vim.visualMode) ? anchor.line : startLine;
 
             anchor = startLine > firstLine
               ? new Pos(startLine - 1, lineLength(cm, startLine - 1))
@@ -3602,7 +3609,15 @@ function initVim$1(CodeMirror) {
            * 那是 expandSelectionToLine 给出的正确终点，不改 —— 改成行尾会
            * 少删一个换行（两行粘死）。只有视觉模式里光标停在行中间
            * （head.ch 非 0）才需要扩到行尾。 */
-          if (head.ch !== 0) {
+          /* head.ch === 0 在**视觉行模式**里必须扩到行尾：
+           *   `VjrX` = 把两整行都换成 'X' → nvim ['XXX','XXX']。
+           * 不扩的话选区只到第二行第 0 列，`rX` 只替换了第一行 + 第二行行首。
+           * 视觉模式下 CodeMirror 的 line 选区本来就该覆盖整行。
+           *
+           * 而 operator-pending（`dd`/`d5j`）不能扩 —— 那里的 head.ch === 0
+           * 是 `expandSelectionToLine` 给出的「被删区间的下一行第 0 列」，
+           * 扩到行尾就少删一个换行，两行粘死。 */
+          if (head.ch !== 0 || (cm.state.vim && cm.state.vim.visualMode)) {
             head.ch = lineLength(cm, head.line);
           }
         } else {

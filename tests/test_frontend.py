@@ -119,7 +119,19 @@ class Base(unittest.TestCase):
             self.page.keyboard.press(k)
 
     def url_path(self):
-        return self.page.url.split('/kb', 1)[-1]
+        """当前页面的路径（**去掉部署前缀**）。
+
+        别用 split('/kb', 1) —— 页面名里带 `kb-` 的（`/page/kb-issue`）
+        会被从中间切断，得到 '-issue'，于是断言 '/page/' 找不到而假红。
+        踩过一次：`test_j_k_move_cursor_and_enter_opens` 报
+        AssertionError: '/page/' not found in '-issue'。
+        """
+        from urllib.parse import urlparse
+        path = urlparse(self.page.url).path
+        base = self.base_path()
+        if base and path.startswith(base):
+            path = path[len(base):]
+        return path
 
     @staticmethod
     def base_path():
@@ -3862,6 +3874,16 @@ class TestVimDiffAgainstNvim(Base):
     ('abc\ndef\nghi', 0, 0, 'd5k'), ('abc\ndef\nghi', 2, 2, 'd5k'),
     ('a\nb\nc\nd\ne', 4, 0, 'j'), ('a\nb\nc\nd\ne', 0, 0, 'k'),
     ('a\nb\nc\nd\ne', 4, 0, 'dj'), ('a\nb\nc\nd\ne', 0, 0, 'dk'),
+    # ── dd 的区间族（粘行 = 数据损坏，逐例与 nvim 对过） ──
+    ('a\nb\nc', 1, 0, 'dd'), ('a\n\nb', 1, 0, 'dd'),
+    ('a\nb\nc', 2, 0, 'dd'), ('a\nb\nc', 0, 0, 'dd'),
+    ('a\nb\nc\nd', 1, 0, '2dd'), ('a\nb\nc\nd', 2, 0, '2dd'),
+    ('a\nb\nc\nd\ne', 1, 0, '2dd'),
+    ('a', 0, 0, 'dd'), ('a\nb\nc', 0, 0, 'dG'), ('a\nb\nc', 1, 0, 'd5j'),
+    ('a\nb\nc\nd', 1, 0, 'Vjd'), ('a\nb\nc\nd', 1, 0, 'Vd'),
+    ('abc\ndef', 0, 0, 'VjrX'), ('abc\ndef', 0, 0, 'VrX'),
+    ('abc\ndef', 0, 0, 'Vjd'), ('abc\ndef', 1, 0, 'Vjd'),
+    ('abc\ndef\nghi', 0, 0, 'VjjrX'),
     # ── dd 的 curswant ──
     ('  abc\ndef\nghi', 0, 2, 'dd'), ('  abc\ndef\nghi', 0, 5, 'dd'),
     ('abc\n  def\nghi', 0, 1, '2dd'), ('abc\n  def\nghi', 0, 5, '2dd'),
