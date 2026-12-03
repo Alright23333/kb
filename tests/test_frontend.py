@@ -3874,6 +3874,14 @@ class TestVimDiffAgainstNvim(Base):
     ('abc\ndef\nghi', 0, 0, 'd5k'), ('abc\ndef\nghi', 2, 2, 'd5k'),
     ('a\nb\nc\nd\ne', 4, 0, 'j'), ('a\nb\nc\nd\ne', 0, 0, 'k'),
     ('a\nb\nc\nd\ne', 4, 0, 'dj'), ('a\nb\nc\nd\ne', 0, 0, 'dk'),
+    # ── changelist `g;` / `g,`（oracle = nvim getchangelist() + 光标） ──
+    ('1\n2\n3\n4\n5\n6\n7\n8', 1, 0, 'dd3jdd2jddg;g;g;g,'),
+    ('1\n2\n3\n4\n5\n6\n7\n8', 0, 0, '3jg;'),
+    ('abcdef', 0, 0, 'xllxxg;g;'),
+    ('a\nb\nc\nd\ne\nf', 1, 0, 'ddjddg;g;'),
+    ('a\nb\nc\nd\ne\nf', 1, 0, '2ddg;g;'),
+    ('a\nb\nc', 0, 0, 'oX\x1boY\x1bg;g;g,'),
+    ('1\n2\n3\n4\n5', 0, 0, '2jddg;g;g;g,g,g,'),
     # ── dd 的区间族（粘行 = 数据损坏，逐例与 nvim 对过） ──
     ('a\nb\nc', 1, 0, 'dd'), ('a\n\nb', 1, 0, 'dd'),
     ('a\nb\nc', 2, 0, 'dd'), ('a\nb\nc', 0, 0, 'dd'),
@@ -3945,6 +3953,14 @@ class TestVimDiffAgainstNvim(Base):
       cm.focus();
       if (cm.state.vim && cm.state.vim.insertMode) CodeMirror.Vim.exitInsertMode(cm);
       cm.setValue(text); cm.clearHistory(); cm.setCursor({line: l, ch: c});
+      /* 换文档：changelist 与「改动基线」都必须复位，否则上一条用例的
+       * 改动条目会串到下一条，`g;` 跳到泡影位置（假红）。 */
+      try {
+        CodeMirror.Vim.getVimGlobalState_().changeList.reset();
+        cm.state.vim.kbLastHistory = null;
+        delete cm.state.vim.kbCmdStartCursor;
+        cm.state.vim.kbCmdLinewise = false;
+      } catch (e) {}
       return cm.getValue();
     }"""
     GET = """() => { const c = window.cm.getCursor();

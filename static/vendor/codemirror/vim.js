@@ -189,6 +189,10 @@ function initVim$1(CodeMirror) {
     //ignore C-w in normal mode
     { keys: '<C-w>', type: 'idle', context: 'normal' },
     // Actions
+    /* changelist 走位。注意 `g;`/`g,` 在 vim 里是**两个字符**的命令，
+     * 且必须排在 `g` 前缀候选里（`gg`/`ge`/`gf`… 都是同族）。 */
+    { keys: 'g;', type: 'action', action: 'changeListWalk', actionArgs: { forward: false }},
+    { keys: 'g,', type: 'action', action: 'changeListWalk', actionArgs: { forward: true }},
     { keys: '<C-i>', type: 'action', action: 'jumpListWalk', actionArgs: { forward: true }},
     { keys: '<C-o>', type: 'action', action: 'jumpListWalk', actionArgs: { forward: false }},
     { keys: '<C-e>', type: 'action', action: 'scroll', actionArgs: { forward: true, linewise: true }},
@@ -528,6 +532,152 @@ function initVim$1(CodeMirror) {
       }
     });
 
+    /* ── changelist（`g;` / `g,` 用）───────────────────────────────────
+     * 和 jumpList 是两套东西，别混：
+     *   · jumpList（`<C-o>`/`<C-i>`）：跳**大跨度**位置（搜索、`gg`、`G`…）
+     *   · changelist（`g;`/`g,`）：只跳**发生过改动**的位置，且带列
+     *
+     * nvim 0.12.2 实测（`getchangelist()` 是权威查询口，无需猜）：
+     *
+     *   ['1'..'8'] @1 首改 dd：
+     *     init            cur=1:0 idx=1 [1:0]      ← 初始就有一条「文件开头」
+     *     dd              cur=1:0 idx=1 [1:0]      ← 改到同一位置，**合并**
+     *     3jdd            cur=4:0 idx=2 [1:0 4:0]
+     *     2jdd            cur=4:0 idx=3 [1:0 4:0 5:0]
+     *     g;              cur=4:0 idx=2            ← 只回退 idx，不动其它
+     *     g;              cur=4:0 idx=1
+     *     g;              cur=1:0 idx=0            ← 回退即跳到该条目的位置
+     *     g,              cur=4:0 idx=1
+     *
+     *   规则逐条（都有实测支撑）：
+     *   ① 打开文件时**预置一条 (0,0)**，idx=1（正好在最后一条之后）
+     *   ② 一次改动 → 若「上一条的位置 == 本次改动后的光标」，只更新那一格的列
+     *      （连按 `x` 在同一行上因此只占一条）；否则 push 新条目，idx 指向它
+     *   ③ 位置一律取「改动**之后**的光标」（`dd` 之后是删掉处，`o`+回车之后是新行）
+     *   ④ `g;` = idx--（钳到 0）后跳到 entries[idx]；`g,` = idx++（钳到最后）后跳
+     *   ⑤ 纯移动**不进** changelist（`3j` 之后 `g;` 仍回 (1,0)）
+     *   ⑥ 改完再 g; 改：索引不前进，但条目集合不变 —— 新改动落在旧条目上就合并
+     */
+    var createChangeList = function() {
+      /* 只保留 vim **可观测**的行为（`g;`/`g,` 之后光标落在哪），不复制它那个
+       * 双向链表的内部结构 —— `getchangelist()` 返回的顺序是「向前链 + 向后链」
+       * 拼起来的，肉眼看着像乱序（实测 `oX oY` 之后是 [3:0 1:0 2:0]）。
+       *
+       * 实测规则（nvim 0.12.2，每条都验过）：
+       *
+       * ① 打开文件预置一条 (0,0)，index=1（指向「最后一条之后」）
+       * ② 一次改动记「改动**之后**的光标位置」
+       * ③ 合并判据 = **上一条目与本次改动在同一行** 且 **两次改动之间光标没动过**：
+       *
+       *      ['abcdef'] 连按 `x llx x`  —— 三次改动，落点 0:0 → 0:2 → 0:2
+       *        entries 只有一条 (0,2)，一按 `g;` 就到 0:2（回退不出这一行）
+       *      而 ['1'..'8'] 的 `dd` → `3jdd` → `2jdd`
+       *        虽然最后两步落点都可能是 4:0，中间**光标被 `3j`/`2j` 移动过**，
+       *        nvim 每次各记一条，所以 `g;` 能一步步退回 4:0 → 4:0 → 1:0。
+       *
+       *    ⚠️ 只比「行」不够（`2jdd` 与 `3jdd` 落同行会被误合并，`g;` 一步到底）；
+       *       只比「位置完全相同」也不够（`x` 换列后会被误拆成两条）。
+       *       必须同时看「中间有没有移动过」。
+       * ④ `g;` = index--（钳 0）；`g,` = index++（钳到最后），然后跳过去
+       * ⑤ 纯移动不进表（`3j` 之后 `g;` 回到 (1,0)）
+       */
+      /* 初始条目 = **(1,0)**，nvim 里是固定的，与打开文件时光标在哪无关
+       * （`getchangelist()` 实测：光标在 0:0 时 entries 也是 [1:0]）。
+       * 所以 `g;` 一路退到底会停在 (1,0)，与 nvim 一致。 */
+      var entries = [{line: 1, ch: 0}];
+      var index = 1;
+      /* entries[0] 本来是「初始基准」，但如果第一次改动正好落在它那一行，
+       * 它会被当作那条改动来用（nvim 实测 `dd`@1:0 之后 idx 仍是 1）。
+       * 这时它就是一个**真正的改动位置**，`g;` 应该能退到它；
+       * 否则（一次改动都没有）它就是纯基准，`g;` 不该跳到它。 */
+      var baseTouched = false;
+      function reset() {
+        while (entries.length) { entries.pop(); }
+        entries.push({line: 1, ch: 0});
+        index = 1;
+        baseTouched = false;
+      }
+      return {
+        entries: function() { return entries; },
+        index: function() { return index; },
+        /* 给测试/换文档用：把整张表复原成「刚打开文件」的样子。
+         * 产品路径上只有切页（`setValue` + `clearHistory`）时会调它。 */
+        reset: reset,
+        last: function() {
+          return (index > 0) ? entries[index - 1] : null;
+        },
+        add: function(pos, startPos, linewise) {
+          var cur = (index > 0) ? entries[index - 1] : null;
+          /* 合并 = 同一行 **且** 这次改动是在「上一条目那一格」发起的。
+           * startPos 是命令**开始前**的光标：
+           *   · `x llx x`：每次起手都在上一条目刚记下的那一格 → 合并
+           *   · `dd` → `3jdd`：`3jdd` 起手在 4:0，而上一条目是 (1,0) → 新增
+           *   · `dd` → `jdd`：起手 2:0 vs (1,0) → 新增
+           * 这样既不会把连续小改拆成多条，也不会把「移动后再删同一行」
+           * 误并成一条（那正是 `g;` 一步到底的原因）。 */
+          /* 合并判据 = **同一条目行号相同**。
+           * nvim 实测（`getchangelist()`）：同一行上的连续改动只占一条 ——
+           *   ['abcdef'] 连按 `x llx x`：全程只有一条 (0,2)，`g;` 不出这一行。
+           * 曾经试过「还要求两次改动起手在同一格」，结果 `llx` 里的两个
+           * `l` 把人算成「移动过」，于是同一次小改被拆成两条，`g;` 退到 (0,0)。
+           * 列变了不是「换了地方」，行变了才是。
+           * 唯一不合并的是改动**落到与上一条目不同的行**：
+           *   `dd`(1:0) → `3jdd`(4:0) → `2jdd`(4:0)
+           *   后两步虽同落 4:0，但 `3jdd` 与上一条 (1,0) 不同行，所以新增。 */
+          /* 先处理「改动落回初始条目那一行」：nvim 实测 `dd` 在 (1,0)、
+           * 初始条目也是 (1,0) 时**不新增**（idx 保持 1，entries 仍是 [1:0]）。
+           * 这一条与行级/字符级无关，得先判。 */
+          if (cur && index === 1 && cur.line === pos.line) {
+            cur.ch = pos.ch;
+            baseTouched = true;
+            return;
+          }
+          /* 合并判据 = 同一行 **且** 这次不是行级操作。
+           *
+           * nvim 实测（`getchangelist()`，唯一的仲裁口）：
+           *   ['abcdef'] `x llx x`  → 全程只有一条 (0,2)，`g;` 不出这一行
+           *   ['1'..'8'] `dd 3jdd 2jdd`
+           *      → **三条** (1,0) (4,0) (5,0)，`g;` 能一步步退
+           *   后两步落点都在 4:0，为什么还新增？因为 `dd` 是**行级**操作：
+           *   它删的是整行，行号必然重排，`getchangelist()` 记的行号甚至
+           *   与光标差一行（记 5:0 而光标在 4:0）—— 行级删除的语义是「删掉
+           *   的那一段」，与字符级「在某一格上改了字」不是一回事。
+           *
+           * 所以：行级操作（`dd`/`cc`/`yy`/`J` 这类换行级的）一律新增；
+           * 字符级操作只要还在同一行就合并 —— 这正是 vim 的观感：
+           * 「在一行里改了几下」算一处改动，「删掉一行」算另一处。
+           */
+          if (cur && cur.line === pos.line && !linewise) {
+            cur.ch = pos.ch;
+            return;
+          }
+          entries[index] = {line: pos.line, ch: pos.ch};
+          entries.length = index + 1;
+          index++;
+        },
+        move: function(forward) {
+          /* 可跳转的条目只从 entries[1] 起 —— entries[0] 是「初始基准」，
+           * 它不是一次改动，`g;` 退到它等于「回到改动之前」，nvim 实测
+           * 在这种情况下**光标不动**：
+           *   ['1'..'8'] `3jg;`（一次改动都没有）→ 光标仍在 3:0
+           *   ['abcdef'] `xllxx g;g;`（只有一条改动）→ 光标仍在 0:2
+           * 所以边界 = 「没有更早/更晚的**真改动**」，就地不动。 */
+          var lo = baseTouched ? 0 : 1, hi = entries.length - 1;
+          if (index < lo) { index = lo; }
+          if (forward) {
+            var want = index + 1;
+            if (want > hi) { return null; }
+            index = want;
+          } else {
+            var back = index - 1;
+            if (back < lo) { return null; }
+            index = back;
+          }
+          var e = entries[index];
+          return e ? {line: e.line, ch: e.ch} : null;
+        }
+      };
+    };
     var createCircularJumpList = function() {
       var size = 100;
       var pointer = -1;
@@ -702,6 +852,7 @@ function initVim$1(CodeMirror) {
         // Replace part of the last substituted pattern
         lastSubstituteReplacePart: undefined,
         jumpList: createCircularJumpList(),
+        changeList: createChangeList(),
         macroModeState: new MacroModeState,
         // Recording latest f, t, F or T motion command.
         lastCharacterSearch: {increment:0, forward:true, selectedCharacter:''},
@@ -1259,6 +1410,10 @@ function initVim$1(CodeMirror) {
         return {type: 'full', command: bestMatch};
       },
       processCommand: function(cm, vim, command) {
+        /* 「起手光标」必须在命令真正动手之前取 —— recordChangePosition 用它
+         * 判断这次改动是不是在「上一条目那一格」发起的（见 createChangeList）。 */
+        snapshotCommandCursor(cm);
+        vim.kbCmdLinewise = false;
         vim.inputState.repeatOverride = command.repeatOverride;
         switch (command.type) {
           case 'motion':
@@ -1357,6 +1512,15 @@ function initVim$1(CodeMirror) {
           this.recordLastEdit(vim, inputState, command);
         }
         actions[command.action](cm, actionArgs, vim);
+        /* action 类改动（`J` `p` `x` `r` `~` `=` `>>`…）在这里统一记账。
+         * 判据是 historySize 增量，所以 `y`/`gv`/`zz` 这类**不改文本**的
+         * action 不会误入 changelist。 */
+        if (command.isEdit) {
+          /* `J`/`gJ` 合并两行 —— 行号会变，按行级算（永远新增一条）。 */
+          vim.kbCmdLinewise = (command.action === 'joinLines');
+          recordChangePosition(cm);
+          vim.kbCmdLinewise = false;
+        }
       },
       processSearch: function(cm, vim, command) {
         if (!cm.getSearchCursor) {
@@ -1743,6 +1907,11 @@ function initVim$1(CodeMirror) {
           if (operatorMoveTo) {
             cm.setCursor(operatorMoveTo);
           }
+          /* 行级 operator（`dd`/`cc`/`yy`）在 changelist 里**永远新增一条**，
+           * 不参与「同行合并」（理由见 createChangeList 的 add）。 */
+          vim.kbCmdLinewise = !!linewise;
+          recordChangePosition(cm);
+          vim.kbCmdLinewise = false;
         }
       },
       recordLastEdit: function(vim, inputState, actionCommand) {
@@ -2650,6 +2819,28 @@ function initVim$1(CodeMirror) {
     }
 
     var actions = {
+      /* `g;`（backward）/ `g,`（forward）：只在 changelist 里走位，不改文本。
+       * 语义见 createChangeList 上的注释（全部来自 nvim getchangelist() 实测）。 */
+      changeListWalk: function(cm, actionArgs, vim) {
+        if (vim.visualMode) {
+          return;
+        }
+        var repeat = actionArgs.repeat || 1;
+        var cl = vimGlobalState.changeList;
+        var pos;
+        for (var i = 0; i < repeat; i++) {
+          pos = cl.move(actionArgs.forward);
+        }
+        if (pos) {
+          /* 行号也要钳 —— 换文档之后旧条目可能指向超出行数的行
+           * （`lineLength(cm, 越界行)` 会拿到 undefined 再读 .length 抛
+           * TypeError，把 keydown 打断）。真实使用里切换页面后按 `g;`
+           * 也会遇到，不是纯测试问题。 */
+          var line = Math.max(cm.firstLine(), Math.min(pos.line, cm.lastLine()));
+          cm.setCursor(line, Math.min(pos.ch,
+            Math.max(0, lineLength(cm, line))));
+        }
+      },
       jumpListWalk: function(cm, actionArgs, vim) {
         if (vim.visualMode) {
           return;
@@ -3873,6 +4064,58 @@ function initVim$1(CodeMirror) {
       if (!cursorEqual(oldCur, newCur)) {
         vimGlobalState.jumpList.add(cm, oldCur, newCur);
       }
+    }
+
+    /* ── 改动位置的记录（`g;`/`g,` 的数据来源）─────────────────────
+     * 判据是「文本真的变了」，不是「按了一个 isEdit 的命令」：
+     * `y`（yank）也标了 isEdit 但不改文本，nvim 实测它**不进** changelist。
+     * 靠 `cm.getDoc().historySize()` 的 {undo, redo} 计数变化判断最准 ——
+     * 它也是 u/redo 的真相，任何真改动都会推动它。
+     *
+     * 位置一律取「改动**之后**的光标」：`dd` 之后光标在被删处、
+     * `o`+回车之后在新行、`x` 之后停在原处（nvim 实测全是这样）。 */
+    function recordChangePosition(cm) {
+      var vim = cm.state.vim;
+      if (!vim) { return; }
+      /* historySize 在某些 CodeMirror 版本/某些 doc 上不存在（切文档、重建
+       * doc 时会短暂为空）。缺了就当「没有改动信息」跳过，绝不能让
+       * `hs.undo` 这种读取把整个 keydown 打断 —— 那会把编辑器按死。 */
+      var doc = cm.getDoc();
+      var hs = (doc && typeof doc.historySize === 'function') ? doc.historySize() : null;
+      if (!hs) { return; }
+      var last = vim.kbLastHistory;
+      /* 第一次进来（还没有基线）时只记基线，不算改动 —— 否则一次
+       * 无关的按键也会凭空 push 一条。 */
+      if (!last) {
+        vim.kbLastHistory = {undo: hs.undo, redo: hs.redo};
+        return;
+      }
+      if (hs.undo !== last.undo || hs.redo !== last.redo) {
+        vim.kbLastHistory = {undo: hs.undo, redo: hs.redo};
+        var cur = cm.getCursor();
+        var startPos = vim.kbCmdStartCursor || cur;
+        vimGlobalState.changeList.add({line: cur.line, ch: cur.ch}, startPos,
+                                     !!vim.kbCmdLinewise);
+      }
+    }
+    /* 每条命令开始前把「起手光标」记下来，供 recordChangePosition 判合并。 */
+    function snapshotCommandCursor(cm) {
+      var vim = cm.state.vim;
+      if (!vim) { return; }
+      var hs = cm.getDoc().historySize();
+      if (!vim.kbLastHistory) {
+        vim.kbLastHistory = {undo: hs.undo, redo: hs.redo};
+      }
+      vim.kbCmdStartCursor = cm.getCursor();
+    }
+    /* vim 状态里没有 kbLastHistory 时（刚打开文件）要把基线立好。
+     * 调用点：进入任何命令之前。基线是「此刻的 historySize」，
+     * 这样下一条命令造成的增量才算这一条命令的改动。 */
+    function syncChangeBaseline(cm) {
+      var vim = cm.state.vim;
+      if (!vim) { return; }
+      var hs = cm.getDoc().historySize();
+      vim.kbLastHistory = {undo: hs.undo, redo: hs.redo};
     }
 
     function recordLastCharacterSearch(increment, args) {
@@ -6002,6 +6245,11 @@ function initVim$1(CodeMirror) {
       if (macroModeState.isRecording) {
         logInsertModeChange(macroModeState);
       }
+      /* 插入模式的一次改动记一条 —— 记的是**退出之后**的光标位置，
+       * 与 nvim 一致（`o`+`X`+回车 之后 g; 回到新插的那一行）。 */
+      if (!isPlaying) {
+        recordChangePosition(cm);
+      }
     }
 
     function _mapCommand(command) {
@@ -6118,7 +6366,13 @@ function initVim$1(CodeMirror) {
             var selectionCount = cm.listSelections().length;
             if (selectionCount > 1)
               lastChange.ignoreCount = selectionCount;
-            var text = changeObj.text.join('\n');
+            /* changeObj.text 在非插入来源的改动里可能是 undefined
+             * （`x`/`dd`/插件直接 replaceRange）。直接 `.join` 会抛
+             * "Cannot read properties of undefined (reading 'length')"，
+             * 把整个 keydown 打断 —— 表现为「按了键，什么也没发生，
+             * 控制台有报错」。插入模式里这次改动本来就该被记进 `.` 寄存器，
+             * 但文本拿不到时按空串处理即可。 */
+            var text = (changeObj.text || []).join('\n');
             if (lastChange.maybeReset) {
               lastChange.changes = [];
               lastChange.maybeReset = false;

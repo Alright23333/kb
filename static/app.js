@@ -2921,6 +2921,10 @@ function openEditor(name, content, token, isJournal) {
   const load = (text) => {
     c.setValue(text || '');
     c.clearHistory();
+    /* 换了文档 ⇒ changelist 必须清空（`g;`/`g,` 是「本文档的改动历史」）。
+     * 不清的话，切到新页按 `g;` 会跳到上一页某次改动的位置 —— 用户看到
+     * 的就是「光标莫名其妙跑到别处」。 */
+    try { CodeMirror.Vim.getVimGlobalState_().changeList.reset(); } catch (e) {}
     /* setValue 会推进 generation，必须 markClean 才能让 isClean() 说干净。
      * 注意：同文档分屏时**不能** clearHistory（会清掉共享撤销历史）。 */
     try { c.markClean(); } catch (e) {}
