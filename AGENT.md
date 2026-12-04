@@ -554,6 +554,45 @@ AstrBot 的 MCP 客户端只在 `anyio.ClosedResourceError` 时重连，404 被�
 `McpError("Session terminated")` **不触发重连** → 工具永久坏掉，
 必须手动重启 AstrBot 才能恢复。
 
+### 40. 「与 nvim 不一致」不等于「该修」——先问这一条能不能修
+
+差分矩阵（318 例对真 nvim）的价值不只是找出偏差，更是**证明哪些偏差不能修**。
+`V` 的光标列就是后者：视觉行模式的选区为了「整行高亮 + operator 覆盖整行」
+必须扩到 `lineLength`，而 CodeMirror 把主光标放在 range head 上，于是
+`V @0:5` 显示 `0:12`（nvim 是 `0:5`）。三种改法全实测失败：
+
+| 改法 | 后果 |
+|---|---|
+| `cm.setCursor` 归位 | 清掉选区 → 视觉模式退出，`VrX`/`VjJ`/`VjgJ` 变空操作（坏 6 例） |
+| 收窄 range head 到行内 | operator 只覆盖到倒数第二行（`VjrX` 得 `XXX\|def`） |
+| 反向提交同一区间 | 选区范围本身变了，`Vjh` 坏 |
+
+「选区必须覆盖整行」和「光标必须停在原字符」在 CodeMirror 5 里**都锚在
+range 两端**，无法同时成立。好在 `vim.sel` 是对的（operator 全走它），
+所以只有**显示列**偏一格，不产生数据错误。
+
+**记账时要写清三件事：修不了、为什么修不了、影响面多大。** 只写「已知偏差」
+的条目，下一个人会照着去修，然后把 6 个 operator 用例打坏。
+
+### 41. kb-issue / kb-done 里的**实测结论也可能是反的**
+
+`=j` 那条记录说「nvim 什么都不做，我们会 reindent」。用 nvim 0.12.2 实测
+（禁用 `cindent`/`autoindent`/`indentexpr` 排除干扰）：
+
+```text
+无 filetype：=j @0:0 → 缩进归零；gg=G → 整份文件顶格
+markdown：  gg=G → 列表嵌套全被拍平
+```
+
+**nvim 会动，我们才是 no-op。** 而且这一条**不该对齐**：KB 正文是大量嵌套
+列表和 tab 大纲，对齐上去等于让用户按一下 `gg=G` 就把整份笔记缩进清掉 ——
+那是数据损坏，不是「更贴近 nvim 原生」。CodeMirror 的 markdown 模式本就没有
+`indent()` 定义，`=` 没有可计算的缩进规则。
+
+所以：**文档里的「实测」也要复验**，尤其是你自己上一轮写的。写错的实测比
+没写更糟 —— 它会把下一个人引到反方向。复验之后要么改记录，要么加一条
+测试锁住「故意不修」的现状（`test_indent_auto_is_noop_on_markdown` 就是后者）。
+
 即"改 KB 侧任何东西都要连带重启机器人"，耦合很蠢。
 
 改 stateless 后：`initialize` 不返回 session-id，带垃圾 id 或不带 id 都返回 200。
