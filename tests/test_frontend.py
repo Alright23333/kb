@@ -26,6 +26,7 @@
     光标行名），不测内部变量名，免得改实现就红一片
   * 每个用例自己开新 page（本地存储、缓冲、镜像互不污染）
 """
+import json
 import os
 import shutil
 import subprocess
@@ -3891,6 +3892,109 @@ class TestVisualLineCursor(Base):
                 self.assertLess(cl, start,
                                 '%s 从第 %d 行出发，被删块首行应在上方，实际 %s'
                                 % (name, start, cur))
+
+    # `d}` 的 49 格 oracle 表（nvim 0.12.2 实测，逐格硬编码）。
+    #
+    # 语料覆盖 kb-issue 记的两种「极边界」：末段前的空行、无空行的两段、
+    # 单行末段、带缩进的末段。每条是 (文档, 起始行, 起始列, nvim 光标,
+    # nvim 各行内容)，光标形如 'L:C'。
+    #
+    # 这批数据是本轮「把 24 格偏差压到 0」的依据：改动前 49 格里 24 格
+    # 与 nvim 不一致（kb-issue 只记了其中 2 格），改完后 0 格。
+    D_PAR_CASES = [
+    ('A1\nA2\n\nC1\nC2', 0, 0, '0:0', ['', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 0, 1, '0:0', ['A', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, 0, '1:0', ['A1', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, 1, '1:0', ['A1', 'A', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 3, 0, '2:0', ['A1', 'A2', '']),
+    ('A1\nA2\n\nC1\nC2', 3, 1, '3:0', ['A1', 'A2', '', 'C']),
+    ('A1\nA2\n\nC1\nC2', 4, 0, '4:0', ['A1', 'A2', '', 'C1', '']),
+    ('A1\nA2\n\nC1\nC2', 4, 1, '4:0', ['A1', 'A2', '', 'C1', 'C']),
+    ('A1\nA2\nC1\nC2', 0, 0, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 0, 1, '0:0', ['A']),
+    ('A1\nA2\nC1\nC2', 1, 0, '0:0', ['A1']),
+    ('A1\nA2\nC1\nC2', 1, 1, '1:0', ['A1', 'A']),
+    ('A1\nA2\nC1\nC2', 2, 0, '1:0', ['A1', 'A2']),
+    ('A1\nA2\nC1\nC2', 2, 1, '2:0', ['A1', 'A2', 'C']),
+    ('A1\nA2\nC1\nC2', 3, 0, '3:0', ['A1', 'A2', 'C1', '']),
+    ('A1\nA2\nC1\nC2', 3, 1, '3:0', ['A1', 'A2', 'C1', 'C']),
+    ('A1\nA2\n\nC1', 0, 0, '0:0', ['', 'C1']),
+    ('A1\nA2\n\nC1', 0, 1, '0:0', ['A', '', 'C1']),
+    ('A1\nA2\n\nC1', 1, 0, '1:0', ['A1', '', 'C1']),
+    ('A1\nA2\n\nC1', 1, 1, '1:0', ['A1', 'A', '', 'C1']),
+    ('A1\nA2\n\nC1', 3, 0, '3:0', ['A1', 'A2', '', '']),
+    ('A1\nA2\n\nC1', 3, 1, '3:0', ['A1', 'A2', '', 'C']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 0, '0:0', ['', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 1, '0:0', ['', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 2, '0:0', ['', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 3, '0:2', ['  a', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 4, '0:3', ['  al', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 5, '0:4', ['  alp', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 0, 6, '0:5', ['  alph', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 0, '1:0', ['  alpha', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 1, '1:0', ['  alpha', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 2, '1:0', ['  alpha', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 3, '1:0', ['  alpha', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 4, '1:0', ['  alpha', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 5, '1:4', ['  alpha', '    b', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 6, '1:5', ['  alpha', '    be', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 1, 7, '1:6', ['  alpha', '    bet', '', 'gamma', '  delta']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 3, 0, '2:0', ['  alpha', '    beta', '']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 3, 1, '3:0', ['  alpha', '    beta', '', 'g']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 3, 2, '3:1', ['  alpha', '    beta', '', 'ga']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 3, 3, '3:2', ['  alpha', '    beta', '', 'gam']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 3, 4, '3:3', ['  alpha', '    beta', '', 'gamm']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 0, '4:0', ['  alpha', '    beta', '', 'gamma', '']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 1, '4:0', ['  alpha', '    beta', '', 'gamma', ' ']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 2, '4:1', ['  alpha', '    beta', '', 'gamma', '  ']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 3, '4:2', ['  alpha', '    beta', '', 'gamma', '  d']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 4, '4:3', ['  alpha', '    beta', '', 'gamma', '  de']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 5, '4:4', ['  alpha', '    beta', '', 'gamma', '  del']),
+    ('  alpha\n    beta\n\ngamma\n  delta', 4, 6, '4:5', ['  alpha', '    beta', '', 'gamma', '  delt']),
+]
+    def test_d_brace_at_eof_matches_nvim(self):
+        """`d}` 在文件末尾附近 49 格全部与 nvim 一致。
+
+        nvim 的两条互斥规则（49 格全表逐格验证）：
+
+        **① 起点列 <= 行内首个非空白 → 行级。**
+           `d} @3:0`（行 'C1'，首个非空白是 0）→ 行级，删掉 'C1' 整行，
+           光标落在**被删块的首行**（`A @3:0` 落在 `2:0`）。
+           `d} @3:1`（ch=1 > 0）→ 不是行级。
+
+        **② 起点列 > 首个非空白 → 字符级包含式，且终点是缓冲区末尾。**
+           `d} @3:1` → `'A1','A2','','C'`：删掉 '1'，加上后面的
+           '\nC1\nC2'，再回退一格（包含式）。我们原来把 `curEnd` 原样
+           交给 `clipToLine`，只删到 `}` 落点那个字符位置，末尾留 'C2'
+           的尾巴（得 `'C','C2'` 两行）。
+
+        改法（`static/vendor/codemirror/vim.js` 的 evalInput）：`}` 落到末行
+        且 `ch > 0` 时，字符级终点直接给成
+        `(lastLine, lineLength(lastLine))` —— 语义是「缓冲区末尾」，
+        而不是「落点字符位置」。这一条把 24 格偏差一次性压到 0。
+        """
+        for doc, line, ch, want_cur, want_lines in self.D_PAR_CASES:
+            self.page.evaluate(
+                "(a) => { const cm = window.cm; const v = cm.state.vim;"
+                "  if (v && v.visualMode) CodeMirror.Vim.exitVisualMode(cm);"
+                "  cm.setValue(a[0]); cm.clearHistory(); cm.focus();"
+                "  cm.setCursor({line: a[1], ch: a[2]}); cm.scrollTo(0, 0); }",
+                [doc, line, ch])
+            self.page.keyboard.press('Escape')
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(110)
+            self.page.keyboard.press('d')
+            self.page.wait_for_timeout(90)
+            self.page.keyboard.press('}')
+            self.page.wait_for_timeout(200)
+            got = json.loads(self.page.evaluate(
+                "() => { const cm = window.cm; const c = cm.getCursor();"
+                "  return JSON.stringify([c.line + ':' + c.ch,"
+                "    cm.getValue().split('\\n')]); }"))
+            self.assertEqual(
+                got, [want_cur, want_lines],
+                '`d}` @%d:%d（文档 %r）与 nvim 不一致：期望 %r，实际 %r'
+                % (line, ch, doc, [want_cur, want_lines], got))
 
     def test_indent_auto_is_noop_on_markdown(self):
         """`=` 在 Markdown 编辑器里必须**是 no-op** —— 这是有意不对齐 nvim。

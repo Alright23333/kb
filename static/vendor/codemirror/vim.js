@@ -1992,6 +1992,23 @@ function initVim$1(CodeMirror) {
                  * 于是末尾留个 '2' 这种碎片。 */
                 curEnd = new Pos(cm.lastLine() + 1, 0);
               }
+            } else if (!linewise && motionArgs.motionName === 'moveByParagraph' &&
+                       curEnd.line === cm.lastLine() && curEnd.ch > 0) {
+              /* `}` 一路走到**文件末尾**时的字符级终点。
+               *
+               * nvim 0.12.2 实测（49 格全表，文档 'A1|A2|_|C1|C2'）：
+               *   d} @3:1  → 'A1','A2','','C'   删掉 '1' + '\nC1\nC2'
+               *   d} @3:0  → 'A1','A2','',''    删掉 'C1'（整行文字没了）
+               *
+               * 两条都说明终点是**缓冲区末尾**（末行行尾 = 最后一格之后），
+               * 不是 `}` 落点那个字符位置。我们原来把 curEnd 原样交给
+               * clipToLine，于是只删到落点字符，末尾留 'C2' 的尾巴 ——
+               * `d} @3:1` 得 'C','C2' 两行而不是一行 'C'。
+               *
+               * 注意这**不是**行级化：行级化会把整行吞掉（'C1' 变 '' 是这种
+               * 效果，但 'C2' 那一行也得消失，而 nvim 明确保留了 'C'）。 */
+              curEnd = new Pos(cm.lastLine(), lineLength(cm, cm.lastLine()));
+              motionArgs.inclusive = true;
             } else if (motionArgs.forward && !motionArgs.kbSearch) {
               // Clip to trailing newlines only if the motion goes forward.
               // 搜索 motion 不参与（见 processSearch 里的 kbSearch 注释）。
