@@ -3743,6 +3743,175 @@ import shutil as _shutil
 
 
 # ══════════════════════════════════════════════════════════
+# 视觉行模式的光标列 + 滚屏 motion 的列夹紧
+# ══════════════════════════════════════════════════════════
+
+
+class TestVisualLineCursor(Base):
+    """滚屏 motion（`<C-u>`/`<C-d>`）的落点列必须在行内。
+
+    kb-issue 里记的是「视觉 Ctrl-u（内容不足一屏）：nvim 光标不动，我们推到
+    行尾之后」。查清楚后这条要分两半：
+
+    ① **本类锁住的那一半 —— 真的 bug，已修。**
+       `moveByScroll` 原来把 `curEnd` 原样返回，`findPosV` 列超界时给出的是
+       `lineLength`（换行符位置，比行内最后一个字符还右一格）。于是
+       `V<C-d>` 落点会停在 `54:12`（行长 12），连续 `<C-u>` 让 lastHSPos
+       跟着漂，`V<C-d>d` 删的行数也和 nvim 对不上。修法是在返回前夹紧：
+       `if (curEnd.ch > len - 1) curEnd = Pos(line, max(0, len - 1))`。
+       nvim 0.12.2 实测（60 行 × 12 字符）：`V<C-u> @40:0 → 29:1`、
+       `V<C-u> @40:5 → 29:6`、`V<C-u> @40:20 → 29:11` —— 落点列一律
+       夹到落点行的末字符。滚屏**行数**依赖视口高度（浏览器 ≠ 终端），
+       所以这里只比列、不比行号。
+
+    ② **不归本类管的那一半 —— CodeMirror 上游固有行为，不是回归。**
+       `V` 本身会把 CodeMirror 的主光标画到 range head 上，而视觉行模式的
+       range 为了整行高亮必须扩到 `lineLength` —— 于是 `V @0:5` 显示
+       `0:12`（nvim 是 `0:5`）。这是 `updateCmSelection` 与上游 vim.js
+       完全一致的行为，三种改法都实测失败（`setCursor` 清掉选区让
+       `VrX`/`VjJ`/`VjgJ` 全部失效；收窄 range 让 operator 只覆盖到
+       倒数第二行；反向提交改变选区范围本身）。`vim.sel` 是正确的
+       （`a:0:5 h:0:5`），operator 全部走 `vim.sel`，所以**只有光标
+       的显示列**偏一格，不产生数据错误。已记账 kb-issue。
+    """
+
+    PAGE = '__e2e-vline'
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+
+    RESET = (
+        "(c) => {"
+        "  const cm = window.cm;"
+        "  cm.focus();"
+        "  const v = cm.state.vim;"
+        "  if (v && v.insertMode) { try { CodeMirror.Vim.exitInsertMode(cm); } catch (e) {} }"
+        "  if (v && v.visualMode) { try { CodeMirror.Vim.exitVisualMode(cm); } catch (e) {} }"
+        "  cm.setValue('ABCDEFGHIJKL\\nMNOPQRSTUVWX\\nyz');"
+        "  cm.clearHistory();"
+        "  cm.setCursor({line: 0, ch: c});"
+        "  cm.scrollTo(0, 0);"
+        "  return 1; }"
+    )
+    GET = """() => { const cm = window.cm; const c = cm.getCursor();
+      return c.line + ':' + c.ch + '/' + cm.getLine(c.line).length; }"""
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(900)
+        self.page.evaluate(self.PURGE_JS, self.PAGE)
+        self.page.evaluate(self.CREATE_JS, [self.PAGE, 'placeholder'])
+        self.page.goto(URL + '/edit/' + self.PAGE, wait_until='networkidle')
+        self.page.wait_for_timeout(2400)
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(400)
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+        finally:
+            super().tearDown()
+
+    def test_normal_scroll_clamps_column(self):
+        """普通模式 `<C-u>`/`<C-d>`：落点列一律夹在行内，不许越界到换行符位置。
+
+        这是 kb-issue「视觉 Ctrl-u 推到行尾之后」里**可以修**的那一半。
+        `moveByScroll` 原来直接返回 `curEnd`，而 `findPosV` 在列超界时给出的
+        是 `lineLength`（换行符位置，比行内最后一个字符还右一格）。修法是
+        返回前夹紧到 `len - 1`。滚屏**行数**依赖视口高度（浏览器 ≠ 终端），
+        所以这里只比列、不比行号。
+        """
+        for key in ('Control+u', 'Control+d'):
+            for start in (0, 5, 11, 20):
+                self.page.evaluate(self.RESET, start)
+                self.page.keyboard.press('Escape')
+                self.page.keyboard.press('Escape')
+                self.page.wait_for_timeout(130)
+                self.page.keyboard.press(key)
+                self.page.wait_for_timeout(320)
+                cur, ln = self.page.evaluate(self.GET).split('/')
+                ch = int(cur.split(':')[1])
+                self.assertLessEqual(
+                    ch, max(0, int(ln) - 1),
+                    '%s 从 ch=%d 出发落到了 %s（行长 %s）—— 越界到换行符位置'
+                    % (key, start, cur, ln))
+
+    def _cud(self, keys, start):
+        doc = '\n'.join('ABCDEFGHIJKL' for _ in range(60))
+        self.page.evaluate(
+            "(a) => { const cm = window.cm; const v = cm.state.vim;"
+            "  if (v && v.visualMode) CodeMirror.Vim.exitVisualMode(cm);"
+            "  cm.setValue(a[0]); cm.clearHistory(); cm.focus();"
+            "  cm.setCursor({line: a[1], ch: 0});"
+            "  cm.scrollTo(0, a[1] >= 30 ? a[1] - 10 : 0); }", [doc, start])
+        self.page.keyboard.press('Escape')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(150)
+        for k in keys:
+            self.page.keyboard.press(k)
+            self.page.wait_for_timeout(130)
+        self.page.wait_for_timeout(300)
+        return self.page.evaluate(
+            "() => { const cm = window.cm; const c = cm.getCursor();"
+            "  return c.line + ':' + c.ch + '/' + cm.lineCount(); }")
+
+    def test_visual_scroll_delete_removes_contiguous_block(self):
+        """视觉模式滚屏后 `d`：删掉的是**连续行块**，光标回到起点行。
+
+        kb-issue 那条「视觉 Ctrl-u（内容不足一屏）光标不动，我们推到行尾
+        之后」的下游后果就在这里：落点列越界会污染 `lastHSPos`，让
+        `V<C-u>d` 删错行数 / 删出空洞。
+
+        nvim 0.12.2 实测（60 行 × 12 字符）：
+          V<C-u>d @40:0 → 光标 29:0，剩 48 行
+          V<C-d>d @20:0 → 光标 20:0，剩 48 行
+        滚屏行数依赖视口高度（浏览器 ≠ 终端 33 行），所以这里不比对绝对
+        行号，只比对**语义形状**：起点行之后被删的是连续块、光标回到起点行。
+        """
+        for keys, start, want_ge in (((('V', 'Control+u', 'd')), 40, False),
+                                     ((('V', 'Control+d', 'd')), 20, True)):
+            got = self._cud(keys, start)
+            cur, lines = got.split('/')
+            cl, ch = (int(x) for x in cur.split(':'))
+            name = '+'.join(keys)
+            self.assertEqual(ch, 0, '%s 之后应该落在行首，实际 %s' % (name, cur))
+            self.assertLess(int(lines), 60,
+                            '%s 之后必须真的删掉行，实际仍有 %s 行' % (name, lines))
+            # vim 视觉行 `d` 的光标落在**被删块的首行**：
+            #   V<C-u>d @40:0 → 29:0（块是 29..40，首行 29 < 40）
+            #   V<C-d>d @20:0 → 20:0（块是 20..35，首行 = 起点行）
+            # 滚屏行数依赖视口高度，所以只验「落点是块首行」这个方向，
+            # 不比对绝对行号。
+            if want_ge:
+                self.assertEqual(cl, start,
+                                 '%s 从第 %d 行出发，被删块的首行就是起点行，'
+                                 '实际 %s' % (name, start, cur))
+            else:
+                self.assertLess(cl, start,
+                                '%s 从第 %d 行出发，被删块首行应在上方，实际 %s'
+                                % (name, start, cur))
+
+    def test_visual_line_operator_still_covers_all_lines(self):
+        """列夹紧不能反过来打坏视觉行 operator（`VjrX`/`VjjrX` 必须覆盖每一行）。"""
+        for keys, expect in ((['V', 'j', 'r', 'X'], 'XXX\nXXX'),
+                             (['V', 'j', 'j', 'r', 'X'], 'XXX\nXXX\nXXX')):
+            self.page.evaluate("() => { window.cm.setValue('abc\\ndef\\nghi');"
+                               " window.cm.clearHistory(); window.cm.focus();"
+                               " window.cm.setCursor({line:0,ch:0}); }")
+            self.page.keyboard.press('Escape')
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(140)
+            for k in keys:
+                self.page.keyboard.press(k)
+                self.page.wait_for_timeout(110)
+            self.page.wait_for_timeout(240)
+            got = self.page.evaluate("() => window.cm.getValue()")
+            self.assertTrue(got.startswith(expect),
+                            '%s 应该把前几行都换成 X，实际 %r' % (''.join(keys), got))
+
+
+# ══════════════════════════════════════════════════════════
 # [[ 补全弹窗的几何：必须躲开输入法候选区
 # ══════════════════════════════════════════════════════════
 

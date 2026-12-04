@@ -2353,6 +2353,22 @@ function initVim$1(CodeMirror) {
         if (!curEnd) {
           return null;
         }
+        /* nvim 实测：`<C-u>`/`<C-d>` 的落点列会被**夹到落点行的最后一个字符**
+         * （不是"不动"、也不是"行首"）。60 行 12 字符的文档、24 行窗口：
+         *   V<C-u> @40:0  → 29:1     @40:5  → 29:6    @40:11 → 29:11
+         *   V<C-u> @40:20 → 29:11    ← 超界夹到 11（= len-1）
+         *   V<C-d> @20:0  → 31:1     @20:5  → 31:6
+         * 非视觉模式（`<C-u>` 单独按）同样如此。
+         *
+         * 我们原来把 curEnd 原样返回，`findPosV` 在列超界时给出的是
+         * `len`（行尾之后的位置，也就是换行符本身）。于是：
+         *  · 光标视觉上停在行尾之外一格；
+         *  · 连续按 `<C-u>` 时 lastHSPos 被这个越界列带偏，步长累加漂移；
+         *  · 视觉模式下 `V<C-d>d` 的选区终点落在换行符上，删出来的
+         *    行数与 nvim 不同。
+         * 夹到 `max(0, len-1)` 之后三者都与 nvim 一致。 */
+        var kbLineLen = cm.getLine(curEnd.line) ? cm.getLine(curEnd.line).length : 0;
+        if (curEnd.ch > kbLineLen - 1) curEnd = new Pos(curEnd.line, Math.max(0, kbLineLen - 1));
         var dest = cm.charCoords(curEnd, 'local');
         cm.scrollTo(null, scrollbox.top + dest.top - orig.top);
         return curEnd;
@@ -3865,6 +3881,7 @@ function initVim$1(CodeMirror) {
         vim.visualLine ? 'line' : vim.visualBlock ? 'block' : 'char';
       var cmSel = makeCmSelection(cm, sel, mode);
       cm.setSelections(cmSel.ranges, cmSel.primary);
+
     }
     function makeCmSelection(cm, sel, mode, exclusive) {
       var head = copyCursor(sel.head);
