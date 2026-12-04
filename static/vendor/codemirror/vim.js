@@ -2027,6 +2027,16 @@ function initVim$1(CodeMirror) {
           operatorArgs.registerName = registerName;
           // Keep track of linewise as it affects how paste and change behave.
           operatorArgs.linewise = linewise;
+          /* 标记「这次 operator 的 motion 是不是段落运动」—— 供 `change` 的
+           * 行级分支判断要不要在「已经只剩一个空行」时跳过补换行（见那里的
+           * 注释），以及字符级分支决定插入点。
+           *
+           * 必须在这里写：`motionArgs` 只在 `evalInput` 期间有 `motionName`
+           * （`processMotion` 写入、`evalInput` 之后就被清空）。
+           * 实测在 `change` 里读 `vim.lastEditInputState.motion` 拿不到值
+           * —— 那个字段在这条路径上早已被清掉，两次补丁都因此静默无效
+           * （正文对、光标列不动、空行照旧）。 */
+          operatorArgs.kbParagraphMotion = (motionArgs.motionName === 'moveByParagraph');
           var operatorMoveTo = operators[operator](
             cm, operatorArgs, cmSel.ranges, oldAnchor, newHead);
           if (vim.visualMode) {
@@ -2628,7 +2638,29 @@ function initVim$1(CodeMirror) {
           }
           if (args.linewise) {
             // Push the next line back down, if there is a next line.
-            if (!wasLastLine) {
+            /* `c}` 删到文件末尾后，文档可能已经只剩**一个空行**，
+             * 此时再补换行就会多插一行。
+             *
+             * nvim 0.12.2 实测（'A1|A2|C1|C2'，无空行的末尾段落）：
+             *   c} @0:0 后按 Z → nvim 剩 **1 行** ['Z']
+             *   d} @0:0          → nvim 剩 **1 行** ['']
+             * 我们 `d}` 已经对（['']），但 `c}` 得 ['Z',''] —— 多一个空行。
+             *
+             * 根因：`wasLastLine` 是**删除之前**算的（那时还有 4 行，为 false），
+             * 删除之后文档已经只剩 1 行，这里却仍按旧值调 `newlineAndIndent`。
+             * 判据要落在**删除之后**的实际状态：`cm.lineCount() > 1`。
+             * 直接改成 `if (!wasLastLine && cm.lineCount() > 1) {` 会把
+             * `cc` 在中间行的既有行为一起改掉，所以只对「排他段落 motion」
+             * 这一路收紧（`args.kbParagraphMotion`）。 */
+            /* 判据不能用 `cm.lineCount() <= 1`：`c}` 从**第二行**出发时
+             * （'A1|A2|C1|C2' @1:0），删完也只剩 1 行 'A1'，但 nvim 仍然
+             * 补一个换行（结果 ['A1','Z']）；而从**第一行**出发
+             * （@0:0）删完是空文档，nvim 补 0 个换行（结果 ['Z']）。
+             *
+             * 真正的分界是「删掉的区间有没有跨过第一行」：起点行是 0 且
+             * 整个缓冲区被删空 → 不补；否则照旧补。等价判据：删除后
+             * `cm.getValue()` 为空串时（起点必然是第 0 行）不补。 */
+            if (!wasLastLine && !(args.kbParagraphMotion && cm.getValue() === '')) {
               cm.setCursor(prevLineEnd);
               CodeMirror.commands.newlineAndIndent(cm);
             }

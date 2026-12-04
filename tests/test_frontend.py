@@ -3952,6 +3952,78 @@ class TestVisualLineCursor(Base):
     ('  alpha\n    beta\n\ngamma\n  delta', 4, 5, '4:4', ['  alpha', '    beta', '', 'gamma', '  del']),
     ('  alpha\n    beta\n\ngamma\n  delta', 4, 6, '4:5', ['  alpha', '    beta', '', 'gamma', '  delt']),
 ]
+    # `c}` 的 22 格 oracle 表：**按 `c}` 之后再敲一个字符**判定插入点。
+    #
+    # 光比 `getcurpos()` 的列会被「行首/字符前」的差 1 骗过去（nvim 报的是
+    # 光标压住的字符列，CodeMirror 报的是字符间隙列）。敲一个 'Z' 再看正文，
+    # 插入点差一格就会直接体现成 'AZ' vs 'ZA'。
+    C_INS_CASES = [
+    ('A1\nA2\n\nC1\nC2', 0, 0, ['Z', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 0, 1, ['AZ', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, 0, ['A1', 'Z', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, 1, ['A1', 'AZ', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 3, 0, ['A1', 'A2', '', 'Z']),
+    ('A1\nA2\n\nC1\nC2', 3, 1, ['A1', 'A2', '', 'CZ']),
+    ('A1\nA2\n\nC1\nC2', 4, 0, ['A1', 'A2', '', 'C1', 'Z']),
+    ('A1\nA2\n\nC1\nC2', 4, 1, ['A1', 'A2', '', 'C1', 'CZ']),
+    ('A1\nA2\nC1\nC2', 0, 0, ['Z']),
+    ('A1\nA2\nC1\nC2', 0, 1, ['AZ']),
+    ('A1\nA2\nC1\nC2', 1, 0, ['A1', 'Z']),
+    ('A1\nA2\nC1\nC2', 1, 1, ['A1', 'AZ']),
+    ('A1\nA2\nC1\nC2', 2, 0, ['A1', 'A2', 'Z']),
+    ('A1\nA2\nC1\nC2', 2, 1, ['A1', 'A2', 'CZ']),
+    ('A1\nA2\nC1\nC2', 3, 0, ['A1', 'A2', 'C1', 'Z']),
+    ('A1\nA2\nC1\nC2', 3, 1, ['A1', 'A2', 'C1', 'CZ']),
+    ('A1\nA2\n\nC1', 0, 0, ['Z', '', 'C1']),
+    ('A1\nA2\n\nC1', 0, 1, ['AZ', '', 'C1']),
+    ('A1\nA2\n\nC1', 1, 0, ['A1', 'Z', '', 'C1']),
+    ('A1\nA2\n\nC1', 1, 1, ['A1', 'AZ', '', 'C1']),
+    ('A1\nA2\n\nC1', 3, 0, ['A1', 'A2', '', 'Z']),
+    ('A1\nA2\n\nC1', 3, 1, ['A1', 'A2', '', 'CZ']),
+]
+
+    def test_c_brace_insert_point_matches_nvim(self):
+        """`c}` 的插入点 22 格全部与 nvim 一致（判据 = 敲 `Z` 后的正文）。
+
+        改动（`static/vendor/codemirror/vim.js` 的 change 行级分支）：
+        `c}` 把整个缓冲区删空时（`cm.getValue() === ''`）**不要**再补换行。
+
+        nvim 0.12.2 实测（无空行的末尾段落 'A1|A2|C1|C2'）：
+          c} @0:0 + Z → ['Z']        ← 删空，不补换行
+          c} @1:0 + Z → ['A1','Z']   ← 还剩 'A1'，要补换行
+        两者删除后 `lineCount()` 都是 1，所以不能按行数判；
+        分界是「缓冲区是不是被删空」。
+
+        坑：`args.kbParagraphMotion` 必须在 `evalInput` 里写。第一版想在
+        `change` 里读 `vim.lastEditInputState.motion`，那字段在这条路径上
+        早被清掉 —— 补丁静默无效（空行照旧、光标列不动）。
+        """
+        for doc, line, ch, want in self.C_INS_CASES:
+            self.page.evaluate(
+                "(a) => { const cm = window.cm; const v = cm.state.vim;"
+                "  if (v && v.visualMode) CodeMirror.Vim.exitVisualMode(cm);"
+                "  if (v && v.insertMode) CodeMirror.Vim.exitInsertMode(cm);"
+                "  cm.setValue(a[0]); cm.clearHistory(); cm.focus();"
+                "  cm.setCursor({line: a[1], ch: a[2]}); cm.scrollTo(0, 0); }",
+                [doc, line, ch])
+            self.page.keyboard.press('Escape')
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(110)
+            self.page.keyboard.press('c')
+            self.page.wait_for_timeout(90)
+            self.page.keyboard.press('}')
+            self.page.wait_for_timeout(150)
+            self.page.keyboard.press('Z')
+            self.page.wait_for_timeout(100)
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(160)
+            got = json.loads(self.page.evaluate(
+                "() => JSON.stringify(window.cm.getValue().split('\\n'))"))
+            self.assertEqual(
+                got, want,
+                '`c}`+Z @%d:%d（文档 %r）插入点与 nvim 不一致：期望 %r，实际 %r'
+                % (line, ch, doc, want, got))
+
     def test_d_brace_at_eof_matches_nvim(self):
         """`d}` 在文件末尾附近 49 格全部与 nvim 一致。
 
