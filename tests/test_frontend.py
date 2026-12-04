@@ -3892,6 +3892,55 @@ class TestVisualLineCursor(Base):
                                 '%s 从第 %d 行出发，被删块首行应在上方，实际 %s'
                                 % (name, start, cur))
 
+    def test_indent_auto_is_noop_on_markdown(self):
+        """`=` 在 Markdown 编辑器里必须**是 no-op** —— 这是有意不对齐 nvim。
+
+        kb-issue 原来记的是「`=j`（无 filetype 纯文本）nvim 什么都不做，
+        我们却会 reindent」。用 nvim 0.12.2 实测，**两边都记反了**：
+
+            无 filetype，禁用 cindent/autoindent/indentexpr：
+              =j @0:0  '  alpha'/'    beta' → 'alpha'/'beta'     ← nvim 会归零
+              == @0:0  '  alpha'           → 'alpha'
+              gg=G     全部行              → 全部顶格
+            filetype=markdown：
+              gg=G  '- item','    - nested','        - deep'
+                    → '- item','- nested','- deep'             ← 列表嵌套被拍平
+
+        我们（CodeMirror markdown 模式没有 `indent()` 定义，`indentAuto`
+        空转）`=` 什么都不做。也就是说**我们比 nvim 更安全**：把 `=` 对齐
+        上去等于故意把用户的列表缩进、引用缩进全部清掉。KB 的正文就是
+        大量嵌套列表和 tab 大纲，这是数据损坏，不是「更贴近 nvim」。
+
+        所以本条锁的是「保持 no-op」，免得后来人照着 kb-issue 的旧记录
+        去「修」成 nvim 的归零行为。
+        """
+        cases = (
+            ('- item\n    - nested\n        - deep', 0, ['=', '=']),
+            ('- item\n    - nested\n        - deep', 0, ['=', 'j']),
+            ('- item\n    - nested\n        - deep', 0, ['g', 'g', '=', 'G']),
+            ('> quote\n> more', 0, ['=', 'j']),
+            ('  alpha\n    beta', 0, ['=', 'j']),
+        )
+        for doc, start, keys in cases:
+            self.page.evaluate(
+                "(a) => { const cm = window.cm; const v = cm.state.vim;"
+                "  if (v && v.visualMode) CodeMirror.Vim.exitVisualMode(cm);"
+                "  cm.setValue(a[0]); cm.clearHistory(); cm.focus();"
+                "  cm.setCursor({line: a[1], ch: 0}); cm.scrollTo(0, 0); }",
+                [doc, start])
+            self.page.keyboard.press('Escape')
+            self.page.keyboard.press('Escape')
+            self.page.wait_for_timeout(150)
+            for k in keys:
+                self.page.keyboard.press(k)
+                self.page.wait_for_timeout(130)
+            self.page.wait_for_timeout(260)
+            got = self.page.evaluate("() => window.cm.getValue()")
+            self.assertEqual(
+                got, doc,
+                '`%s` 不该改动 Markdown 正文（nvim 会拍平列表缩进，我们故意不对齐）。'
+                ' 期望 %r，实际 %r' % (''.join(keys), doc, got))
+
     def test_visual_line_operator_still_covers_all_lines(self):
         """列夹紧不能反过来打坏视觉行 operator（`VjrX`/`VjjrX` 必须覆盖每一行）。"""
         for keys, expect in ((['V', 'j', 'r', 'X'], 'XXX\nXXX'),
