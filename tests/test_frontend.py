@@ -3982,6 +3982,127 @@ class TestVisualLineCursor(Base):
     ('A1\nA2\n\nC1', 3, 1, ['A1', 'A2', '', 'CZ']),
 ]
 
+    # 段落**文本对象**的 oracle 表（nvim 0.12.2，每项 4 份语料 × 每行）。
+    #
+    # 每条是 (文档, 起始行, nvim 光标, nvim 各行内容)。起始列固定 0。
+    #
+    DIP_CASES = [
+    ('A1\nA2\n\nC1\nC2', 0, '0:0', ['', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, '0:0', ['', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 2, '2:0', ['A1', 'A2', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 3, '2:0', ['A1', 'A2', '']),
+    ('A1\nA2\n\nC1\nC2', 4, '2:0', ['A1', 'A2', '']),
+    ('A1\nA2\nC1\nC2', 0, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 1, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 2, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 3, '0:0', ['']),
+    ('A1\nA2\n\nC1', 0, '0:0', ['', 'C1']),
+    ('A1\nA2\n\nC1', 1, '0:0', ['', 'C1']),
+    ('A1\nA2\n\nC1', 2, '2:0', ['A1', 'A2', 'C1']),
+    ('A1\nA2\n\nC1', 3, '2:0', ['A1', 'A2', '']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 0, '0:0', ['', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 1, '0:0', ['', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 2, '2:0', ['A1', 'A2', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 3, '3:0', ['A1', 'A2', '', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 4, '3:0', ['A1', 'A2', '', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 5, '5:0', ['A1', 'A2', '', 'C1', 'C2', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 6, '5:0', ['A1', 'A2', '', 'C1', 'C2', '']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 7, '5:0', ['A1', 'A2', '', 'C1', 'C2', '']),
+]
+    CIP_CASES = [
+    ('A1\nA2\n\nC1\nC2', 0, '0:0', ['', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, '0:0', ['', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 2, '2:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 3, '3:0', ['A1', 'A2', '', '']),
+    ('A1\nA2\n\nC1\nC2', 4, '3:0', ['A1', 'A2', '', '']),
+    ('A1\nA2\nC1\nC2', 0, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 1, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 2, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 3, '0:0', ['']),
+    ('A1\nA2\n\nC1', 0, '0:0', ['', '', 'C1']),
+    ('A1\nA2\n\nC1', 1, '0:0', ['', '', 'C1']),
+    ('A1\nA2\n\nC1', 2, '2:0', ['A1', 'A2', '', 'C1']),
+    ('A1\nA2\n\nC1', 3, '3:0', ['A1', 'A2', '', '']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 0, '0:0', ['', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 1, '0:0', ['', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 2, '2:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 3, '3:0', ['A1', 'A2', '', '', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 4, '3:0', ['A1', 'A2', '', '', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 5, '5:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 6, '6:0', ['A1', 'A2', '', 'C1', 'C2', '', '']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 7, '6:0', ['A1', 'A2', '', 'C1', 'C2', '', '']),
+]
+    YIP_CASES = [
+    ('A1\nA2\n\nC1\nC2', 0, '0:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, '0:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 2, '2:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 3, '3:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 4, '3:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\nC1\nC2', 0, '0:0', ['A1', 'A2', 'C1', 'C2']),
+    ('A1\nA2\nC1\nC2', 1, '0:0', ['A1', 'A2', 'C1', 'C2']),
+    ('A1\nA2\nC1\nC2', 2, '0:0', ['A1', 'A2', 'C1', 'C2']),
+    ('A1\nA2\nC1\nC2', 3, '0:0', ['A1', 'A2', 'C1', 'C2']),
+    ('A1\nA2\n\nC1', 0, '0:0', ['A1', 'A2', '', 'C1']),
+    ('A1\nA2\n\nC1', 1, '0:0', ['A1', 'A2', '', 'C1']),
+    ('A1\nA2\n\nC1', 2, '2:0', ['A1', 'A2', '', 'C1']),
+    ('A1\nA2\n\nC1', 3, '3:0', ['A1', 'A2', '', 'C1']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 0, '0:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 1, '0:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 2, '2:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 3, '3:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 4, '3:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 5, '5:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 6, '6:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 7, '6:0', ['A1', 'A2', '', 'C1', 'C2', '', 'D1', 'D2']),
+]
+
+    def _tobj(self, keys, doc, line):
+        self.page.evaluate(
+            "(a) => { const cm = window.cm; const v = cm.state.vim;"
+            "  if (v && v.visualMode) CodeMirror.Vim.exitVisualMode(cm);"
+            "  if (v && v.insertMode) CodeMirror.Vim.exitInsertMode(cm);"
+            "  cm.setValue(a[0]); cm.clearHistory(); cm.focus();"
+            "  cm.setCursor({line: a[1], ch: 0}); cm.scrollTo(0, 0); }",
+            [doc, line])
+        self.page.keyboard.press('Escape')
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(110)
+        for k in keys:
+            self.page.keyboard.press(k)
+            self.page.wait_for_timeout(110)
+        self.page.wait_for_timeout(200)
+        got = json.loads(self.page.evaluate(
+            "() => { const cm = window.cm; const c = cm.getCursor();"
+            "  return JSON.stringify([c.line + ':' + c.ch,"
+            "    cm.getValue().split('\\n')]); }"))
+        self.page.keyboard.press('Escape')
+        self.page.wait_for_timeout(80)
+        return got
+
+    def test_dip_matches_nvim(self):
+        """`dip`（inner paragraph）13+ 格全部与 nvim 一致。
+
+        本来就是对的，加这条是**回归保护**：`cip`/`dap` 的补丁都在
+        `textObjectManipulation` 的 `p` 分支附近，很容易顺手带坏 `dip`。
+        """
+        for doc, line, want_cur, want in self.DIP_CASES:
+            got = self._tobj(('d', 'i', 'p'), doc, line)
+            self.assertEqual(got, [want_cur, want],
+                             '`dip` @%d:0（%r）期望 %r，实际 %r'
+                             % (line, doc, [want_cur, want], got))
+
+    def test_cip_matches_nvim(self):
+        """`cip` 在段末把缓冲区删空时**不补空行** —— 与 `c}` 同一个病。
+
+        nvim 0.12.2 实测（末尾段落前面没有空行时）：
+          'A1|A2|C1|C2'  cip 任意行 → 1 行 ['']     我们原来 2 行 ['','']
+          'A1|A2|_|C1|C2' cip → ['','C1','C2']      （段前空行保留）
+        """
+        for doc, line, want_cur, want in self.CIP_CASES:
+            got = self._tobj(('c', 'i', 'p'), doc, line)
+            self.assertEqual(got, [want_cur, want],
+                             '`cip` @%d:0（%r）期望 %r，实际 %r'
+                             % (line, doc, [want_cur, want], got))
     def test_c_brace_insert_point_matches_nvim(self):
         """`c}` 的插入点 22 格全部与 nvim 一致（判据 = 敲 `Z` 后的正文）。
 
@@ -4023,6 +4144,25 @@ class TestVisualLineCursor(Base):
                 got, want,
                 '`c}`+Z @%d:%d（文档 %r）插入点与 nvim 不一致：期望 %r，实际 %r'
                 % (line, ch, doc, want, got))
+
+    def test_yip_puts_cursor_at_paragraph_start(self):
+        """`yip`/`yap` 之后光标回到**段落首行**（`y}` 仍原地不动）。
+
+        nvim 0.12.2 实测（4 份语料 × 每行 = 27 格）：
+          'A1|A2|_|C1|C2'  yip @1:0 → 0:0   yip @4:0 → 3:0
+          'A1|A2|C1|C2'    yip @1/2/3:0 → 全部 0:0（整份只有一段）
+        我们原来 `yank` 的行级分支一律 `return oldAnchor`，6/13 格原地不动。
+
+        ⚠️ 这里必须用 `kbParagraphTextObject` 而不是 `kbParagraphMotion`：
+        第一版把两者合成一个标记，`y}`（段落**运动**，nvim 原地不动）被一并
+        改成移动光标，差分矩阵当场报 1 例回归（`y}` @1:2 期望 1:2、实际 1:0）。
+        同一按键在 motion / textobject 两种上下文里语义不同。
+        """
+        for doc, line, want_cur, want in self.YIP_CASES:
+            got = self._tobj(('y', 'i', 'p'), doc, line)
+            self.assertEqual(got, [want_cur, want],
+                             '`yip` @%d:0（%r）期望光标 %s，实际 %r'
+                             % (line, doc, want_cur, got))
 
     def test_d_brace_at_eof_matches_nvim(self):
         """`d}` 在文件末尾附近 49 格全部与 nvim 一致。
