@@ -2036,7 +2036,26 @@ function initVim$1(CodeMirror) {
            * 实测在 `change` 里读 `vim.lastEditInputState.motion` 拿不到值
            * —— 那个字段在这条路径上早已被清掉，两次补丁都因此静默无效
            * （正文对、光标列不动、空行照旧）。 */
-          operatorArgs.kbParagraphMotion = (motionArgs.motionName === 'moveByParagraph');
+          /* 段落**文本对象**（`dap`/`dip`/`cip`/`yap`）也算进来 —— 它们走的是
+           * `textObjectManipulation` 而不是 `moveByParagraph`，但段末语义一致：
+           * `cip` 在「末尾段落前面没有空行」时把缓冲区删空，nvim 不补换行
+           * （'A1|A2|C1|C2' 任意行 `cip` + Z → [''], 只剩 1 行），我们补了。
+           * 同族扫描实测：`cip` 13 格里 4 格差这个。 */
+          /* 两个**不同**的标记，别再合成一个 —— 同一按键在 motion / textobject
+           * 两种上下文里语义不同（这类合并已经打坏过多组用例）：
+           *   · `kbParagraphMotion`：段落**运动**或段落**文本对象**都算。
+           *     用途是「段末收尾」（c} 删空后不补换行、d} 字符级终点）。
+           *   · `kbParagraphTextObject`：**只有**段落文本对象。
+           *     用途是 `yip`/`yap` 之后的光标落点。
+           * 混用会立刻出事：`y}` 是 moveByParagraph，nvim 里它**原地不动**，
+           * 而 `yip` 要移到段首 —— 合成一个标记后 `y}` 被一并改成移动，
+           * 差分矩阵当场报 1 例回归（@1:2 期望 1:2、实际 1:0）。 */
+          operatorArgs.kbParagraphTextObject = (
+              motionArgs.motionName === 'textObjectManipulation' &&
+              motionArgs.selectedCharacter === 'p');
+          operatorArgs.kbParagraphMotion = (
+              motionArgs.motionName === 'moveByParagraph' ||
+              operatorArgs.kbParagraphTextObject);
           var operatorMoveTo = operators[operator](
             cm, operatorArgs, cmSel.ranges, oldAnchor, newHead);
           if (vim.visualMode) {
@@ -2983,6 +3002,22 @@ function initVim$1(CodeMirror) {
                            ranges[0].head, ranges[0].anchor);
         }
         if (args.linewise) {
+          /* 段落**文本对象**是例外：`yip`/`yap` 之后光标落到**段落首行**，
+           * 而 `yy`/`yj`/`yG` 是原地不动。
+           *
+           * nvim 0.12.2 实测（13 格，3 份语料）：
+           *   'A1|A2|_|C1|C2'  yip @1:0 → 光标 **0:0**（段落首行 A1）
+           *                    yip @4:0 → 光标 **3:0**（段落首行 C1）
+           *   'A1|A2|C1|C2'    yip @1:0/@2:0/@3:0 → 全部 **0:0**
+           *                     （整份文档只有一个段落，首行就是第 0 行）
+           * 我们原来一律 return oldAnchor，于是原地不动 —— 6/13 格偏差。
+           *
+           * 判据用 `args.kbParagraphMotion`（evalInput 里写入，已包含
+           * `moveByParagraph` 与 `textObjectManipulation` + `p` 两种）。
+           * `yy`/`yj`/`yG` 没这个标记，照旧原地不动。 */
+          if (args.kbParagraphTextObject) {
+            return cursorMin(ranges[0].anchor, ranges[0].head);
+          }
           // yy / yj / yG：vim 把光标留在原行首非空白处，我们保持原地
           return oldAnchor;
         }
