@@ -4719,6 +4719,24 @@ function initVim$1(CodeMirror) {
         }
       }
       start = new Pos(i, 0);
+      /* `ap` 在**末段落**还要往回吃掉紧邻的空行。
+       *
+       * nvim 0.12.2 实测（`dap`，13 格 × 4 份语料）：
+       *   'A1|A2|_|C1|C2'  @3:0 → ['A1','A2']        删掉 _,C1,C2
+       *   'A1|A2|_|C1|C2'  @2:0 → ['A1','A2']        同上（起点本就是空行）
+       *   'A1|A2|_|C1|C2|_|D1|D2' @7:0 → ['A1','A2','','C1','C2']
+       *                                      删掉 _,D1,D2（**只吃一个空行段**）
+       *
+       * 判据是「区间越过文件末尾」且「起点不在空行上」：
+       *   · 越过末尾（end.line > max）说明后面没有段后空行可吃；
+       *   · 起点已在空行上时不能再往前吃 —— 否则 @7:0 会连 C2 一起删掉
+       *     （实测过，正是这个把 dap @0:0 从 ['C1','C2'] 改坏成 ['C2']）。
+       * 只对 `ap`（inclusive）生效，`dip` 本来就全对（各 27 格 0 偏差）。 */
+      if (inclusive && end.line > max && start.line > min && !isEmpty(start.line)) {
+        while (start.line > min && isEmpty(start.line - 1)) {
+          start.line--;
+        }
+      }
       return { start: start, end: end };
     }
   function getSentence(cm, cur, repeat, dir, inclusive /*includes whitespace*/) {

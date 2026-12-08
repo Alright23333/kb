@@ -4145,6 +4145,54 @@ class TestVisualLineCursor(Base):
                 '`c}`+Z @%d:%d（文档 %r）插入点与 nvim 不一致：期望 %r，实际 %r'
                 % (line, ch, doc, want, got))
 
+    def test_dap_matches_nvim(self):
+        """`dap`（a paragraph）23 格全部与 nvim 一致。
+
+        规则：`ap` 优先吃掉**段后**空行；区间越过文件末尾（末段落、后面没有
+        空行）时改为往回吃**段前**紧邻的空行，但**只在起点不是空行时**。
+
+        nvim 0.12.2 实测：
+          'A1|A2|_|C1|C2'          dap @3:0 → ['A1','A2']   段前空行也删
+                                  dap @2:0 → ['A1','A2']   起点本是空行
+          'A1|A2|_|C1|C2|_|D1|D2'  dap @7:0 → ['A1','A2','','C1','C2']
+                                                          只吃一个空行段
+
+        第一版写成 `if (inclusive) tmp.end.line++`，把 `dap @0:0` 从
+        `['C1','C2']` 改坏成 `['C2']`（多删一行 C1）—— 那段逻辑动的是
+        **终点**，而真正差的是**起点**要往回走。判据必须是「区间越过末尾
+        且起点非空」，否则 @7:0 会连 C2 一起删。
+        """
+        for doc, line, want_cur, want in self.DAP_CASES:
+            got = self._tobj(('d', 'a', 'p'), doc, line)
+            self.assertEqual(got, [want_cur, want],
+                             '`dap` @%d:0（%r）期望 %r，实际 %r'
+                             % (line, doc, [want_cur, want], got))
+
+    DAP_CASES = [
+    ('A1\nA2\n\nC1\nC2', 0, '0:0', ['C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 1, '0:0', ['C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2', 2, '1:0', ['A1', 'A2']),
+    ('A1\nA2\n\nC1\nC2', 3, '1:0', ['A1', 'A2']),
+    ('A1\nA2\n\nC1\nC2', 4, '1:0', ['A1', 'A2']),
+    ('A1\nA2\nC1\nC2', 0, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 1, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 2, '0:0', ['']),
+    ('A1\nA2\nC1\nC2', 3, '0:0', ['']),
+    ('A1\nA2\n\nC1', 0, '0:0', ['C1']),
+    ('A1\nA2\n\nC1', 1, '0:0', ['C1']),
+    ('A1\nA2\n\nC1', 2, '1:0', ['A1', 'A2']),
+    ('A1\nA2\n\nC1', 3, '1:0', ['A1', 'A2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 0, '0:0', ['C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 1, '0:0', ['C1', 'C2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 2, '2:0', ['A1', 'A2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 3, '3:0', ['A1', 'A2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 4, '3:0', ['A1', 'A2', '', 'D1', 'D2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 5, '4:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 6, '4:0', ['A1', 'A2', '', 'C1', 'C2']),
+    ('A1\nA2\n\nC1\nC2\n\nD1\nD2', 7, '4:0', ['A1', 'A2', '', 'C1', 'C2']),
+]
+
+
     def test_yip_puts_cursor_at_paragraph_start(self):
         """`yip`/`yap` 之后光标回到**段落首行**（`y}` 仍原地不动）。
 
