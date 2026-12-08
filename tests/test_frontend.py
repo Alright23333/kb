@@ -4145,6 +4145,50 @@ class TestVisualLineCursor(Base):
                 '`c}`+Z @%d:%d（文档 %r）插入点与 nvim 不一致：期望 %r，实际 %r'
                 % (line, ch, doc, want, got))
 
+    def test_switch_buffer_keeps_editing_state(self):
+        """切 buffer 再切回来，编辑器还是开着的，光标也回到原处（最小档）。
+
+        nvim 的语义：每个 buffer 各自记着内容与光标，切回去还在原处；
+        但**模式回到 normal**（insert 是「正在输入」，不是 buffer 的属性）。
+        实测 nvim：在 a 的 insert 里敲字 → :buffer b → :buffer a，
+        正文和光标都在，mode=n。
+
+        我们原来 `dispatch()` 里无条件 `state.editing = false`，
+        点 tab 或按 ]b 之后再也回不去，必须重新点「编辑」。
+        """
+        A, B = '__e2e-bufA', '__e2e-bufB'
+        try:
+            for n, c in ((A, 'alpha1\nalpha2\n'), (B, 'beta1\nbeta2\n')):
+                self.page.evaluate(self.PURGE_JS, n)
+                self.page.evaluate(self.CREATE_JS, [n, c])
+            self.page.goto(URL + '/edit/' + A, wait_until='networkidle')
+            self.page.wait_for_timeout(2400)
+            self.page.evaluate("() => { const cm = window.cm; cm.focus();"
+                               " cm.setCursor({line: 1, ch: 3}); }")
+            self.page.wait_for_timeout(250)
+            # 切到 B 再切回 A（走真实的 navigate 路径，和点 tab 同一个入口）
+            self.page.evaluate("(n) => window.navigate('page', n)", B)
+            self.page.wait_for_timeout(800)
+            self.assertFalse(self.page.evaluate(
+                "() => !!document.querySelector('#editor.open')"),
+                '切到别的 buffer 时编辑器应该收起')
+            self.page.evaluate("(n) => window.navigate('page', n)", A)
+            self.page.wait_for_timeout(1200)
+            st = self.page.evaluate(
+                "() => { const cm = window.cm; const c = cm.getCursor();"
+                "  return JSON.stringify({ editing: !!document.querySelector('#editor.open'),"
+                "    cur: c.line + ':' + c.ch }); }")
+            got = json.loads(st)
+            self.assertTrue(got['editing'],
+                            '切回原 buffer 后编辑器应该还开着，实际 %r' % got)
+            self.assertEqual(got['cur'], '1:3',
+                             '光标应该回到原处，实际 %r' % got)
+        finally:
+            for n in (A, B):
+                self.page.goto(URL + '/', wait_until='domcontentloaded')
+                self.page.wait_for_timeout(300)
+                self.page.evaluate(self.PURGE_JS, n)
+
     def test_dap_matches_nvim(self):
         """`dap`（a paragraph）23 格全部与 nvim 一致。
 

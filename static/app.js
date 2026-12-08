@@ -778,6 +778,9 @@ function navigate(target, arg, opts) {
 /* 编辑器里保护未保存改动。
  * 心智模型借自 vim 的 E37（no write since last change）：
  * 有改动就不静默换页，先让用户选 保存 / 丢弃 / 取消。 */
+/* 最小档的「切 buffer 不丢编辑态」记忆：只记最近一个编辑过的 buffer
+ * （名字 + 光标 + 滚动位置）。完整档（每个 buffer 各记一份）见 kb-issue。 */
+let lastEditBuffer = null;
 let pendingNav = null;
 let navGuardBusy = false;
 
@@ -825,6 +828,28 @@ function dispatch(target, arg) {
   // 离开编辑器（除了仍在编辑态的子路由）。分屏一并收掉 —— 但是脏窗口
   // 不放行：宁可留着两栏让用户先处理，也不能静默丢改动。
   if (target !== 'edit' && target !== 'new') {
+    /* 切 buffer 不丢编辑态（最小档：只记一个）。
+     *
+     * nvim 的语义是每个 buffer 各自记着自己的内容与光标，切回去还在原处
+     * （实测：在 a 的 insert 里敲字 → :buffer b → :buffer a，正文和光标都还在，
+     * 但**模式回到 normal**，因为 insert 是「正在输入」而不是 buffer 的属性）。
+     *
+     * 我们原来在这里无条件 state.editing = false，于是从编辑页点 tab 或按
+     * ]b 就再也回不去，用户必须先重新点「编辑」。
+     *
+     * 只记**干净**的那一个：有未保存改动时 guardDirtyNav 已经先问过了
+     * （保存/丢弃/留下），到这里还脏说明用户选了留下，不该被记住后静默丢弃。
+     * 分屏也不参与（多窗口各有各的 pane，记一个会串页）。 */
+    if (state.editing && !dirtyAny() && !isSplit() && state.current) {
+      // `cm` 是活动 pane 的编辑器镜像（app.js 顶部约定：别直接摸 panes[act]）
+      const c = cm ? cm.getCursor() : null;
+      lastEditBuffer = {
+        name: state.current,
+        line: c ? c.line : 0,
+        ch: c ? c.ch : 0,
+        scroll: cm ? cm.getScrollInfo().top : 0,
+      };
+    }
     state.editing = false;
     if (isSplit() && !dirtyAny()) dropSplit(true);
   }
@@ -1248,6 +1273,27 @@ async function showHome(token) {
 
 async function showPage(name, token) {
   if (!name) { showHome(token); return; }
+  /* 切回刚才编辑过的那个 buffer → 直接回到编辑态并恢复光标（最小档）。
+   * 只在同一页、没有别的编辑动作时才恢复；`openEditor` 自己会设 editing。 */
+  if (lastEditBuffer && lastEditBuffer.name
+      && lastEditBuffer.name.toLowerCase() === String(name).toLowerCase()) {
+    const mem = lastEditBuffer;
+    lastEditBuffer = null;
+    openEditor(name, null, token);
+    // 内容异步加载，光标要等 load() 之后才能设
+    const wait = setInterval(() => {
+      if (!cm || cm.getValue() === undefined) return;
+      clearInterval(wait);
+      const max = cm.lineCount() - 1;
+      const line = Math.max(0, Math.min(mem.line, max));
+      const ch = Math.min(mem.ch, cm.getLine(line) ? cm.getLine(line).length : 0);
+      cm.setCursor({ line, ch });
+      if (mem.scroll) cm.scrollTo(0, mem.scroll);
+      cm.focus();
+    }, 30);
+    setTimeout(() => clearInterval(wait), 3000);
+    return;
+  }
   state.current = name;
   state.editing = false;
   addBuffer(name);
