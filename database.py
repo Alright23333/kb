@@ -64,7 +64,10 @@ CREATE TABLE IF NOT EXISTS page_versions (
     content    TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
-CREATE INDEX IF NOT EXISTS idx_versions_name ON page_versions(page_name);
+-- 索引必须与列的排序规则一致（page_name 是 COLLATE NOCASE）。
+-- 不带 NOCASE 时 `WHERE page_name = ?` 虽然结果正确（列声明已 NOCASE），
+-- 但索引的排序规则对不上，规划器拿不到最优的索引范围扫描。
+CREATE INDEX IF NOT EXISTS idx_versions_name ON page_versions(page_name COLLATE NOCASE);
 
 -- Snapshot previous content when it actually changes.
 CREATE TRIGGER IF NOT EXISTS pages_version_on_update
@@ -122,4 +125,28 @@ async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("PRAGMA journal_mode=WAL")
         await db.executescript(SCHEMA)
+        await _migrate_versions_index(db)
         await db.commit()
+
+
+async def _migrate_versions_index(db) -> None:
+    """把老库里的 idx_versions_name 换成带 COLLATE NOCASE 的版本。
+
+    SCHEMA 里用的是 `CREATE INDEX IF NOT EXISTS`，对**已存在**的旧索引
+    什么都不做 —— 只改 SCHEMA 的话，新库是对的，老库永远修不到。
+    这里查一下实际定义，不一致就删了重建（幂等，可以反复跑）。
+    """
+    try:
+        row = await (await db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_versions_name'"
+        )).fetchone()
+    except Exception:
+        return
+    if not row or not row[0]:
+        return
+    if "NOCASE" in row[0].upper():
+        return
+    await db.execute("DROP INDEX IF EXISTS idx_versions_name")
+    await db.execute(
+        "CREATE INDEX idx_versions_name ON page_versions(page_name COLLATE NOCASE)"
+    )
