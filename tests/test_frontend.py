@@ -4221,6 +4221,52 @@ class TestVisualLineCursor(Base):
                 '`c}`+Z @%d:%d（文档 %r）插入点与 nvim 不一致：期望 %r，实际 %r'
                 % (line, ch, doc, want, got))
 
+    def test_split_restores_both_panes(self):
+        """分屏切走再切回：两栏都重建，各自的光标回到原处。
+
+        `:vsplit` 的第二栏在切视图时会被 dropSplit **销毁**（CodeMirror
+        实例跟着没了），所以不是「还在那儿」而是「记下来再重建」。
+
+        实测踩过两次：
+          · 恢复逻辑写在 showPage 里没用 —— `navigate('edit', …)` 走的是
+            dispatch 的 edit 分支（openEditor），根本不经过 showPage。
+          · 先放第一栏光标也没用 —— openSplit 内部 setActivePane(1) 会把
+            第一栏带回 0:0，必须等第二栏建好再一起放。
+        """
+        A, B = '__e2e-spA', '__e2e-spB'
+        try:
+            for n, c in ((A, 'aaaa1\naaaa2\naaaa3\n'), (B, 'bbbb1\nbbbb2\nbbbb3\n')):
+                self.page.evaluate(self.PURGE_JS, n)
+                self.page.evaluate(self.CREATE_JS, [n, c])
+            self.page.goto(URL + '/edit/' + A, wait_until='networkidle')
+            self.page.wait_for_timeout(2400)
+            self.page.evaluate("() => { const cm = window.cm; cm.focus();"
+                               " cm.setCursor({line: 1, ch: 2}); }")
+            self.page.wait_for_timeout(250)
+            self.page.evaluate("(n) => openSplit(n, 'v')", B)
+            self.page.wait_for_timeout(1800)
+            self.page.evaluate("() => { const cm = window.cm; cm.focus();"
+                               " cm.setCursor({line: 2, ch: 1}); }")
+            self.page.wait_for_timeout(300)
+            # 切到阅读视图，再切回编辑页
+            self.page.evaluate("(n) => window.navigate('page', n)", A)
+            self.page.wait_for_timeout(900)
+            self.page.evaluate("(n) => window.navigate('edit', n)", B)
+            self.page.wait_for_timeout(2400)
+            got = self.page.evaluate(
+                "() => JSON.stringify({ panes: panes.length,"
+                "  cursors: panes.map(p => p.cm ? (p.cm.getCursor().line + ':' + p.cm.getCursor().ch) : null) })")
+            st = json.loads(got)
+            self.assertGreaterEqual(st['panes'], 2,
+                                    '切回来应该还是两栏，实际 %r' % st)
+            self.assertEqual(st['cursors'][1], '2:1',
+                             '第二栏光标应该回到 2:1，实际 %r' % st)
+        finally:
+            for n in (A, B):
+                self.page.goto(URL + '/', wait_until='domcontentloaded')
+                self.page.wait_for_timeout(300)
+                self.page.evaluate(self.PURGE_JS, n)
+
     def test_switch_buffer_keeps_editing_state(self):
         """切 buffer 再切回来，编辑器还是开着的，光标也回到原处（最小档）。
 

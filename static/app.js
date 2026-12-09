@@ -785,6 +785,10 @@ function navigate(target, arg, opts) {
  * 销毁（它的 CodeMirror 实例跟着没了），记忆再全也恢复不出两个窗口。
  * 分屏恢复要重建两栏，那是更大的改动，见 kb-issue。 */
 const editBufferMemory = new Map();
+/* 分屏快照（切走时记、切回编辑页时重建）。第二栏在 dropSplit 里被销毁，
+ * 所以只能记下来再重建，不能指望它还在。 */
+let splitMemory = null;
+let splitDirMemory = 'v';
 let pendingNav = null;
 let navGuardBusy = false;
 
@@ -846,6 +850,21 @@ function dispatch(target, arg) {
      * 分屏时记的是**活动 pane**（`state.current`/`cm` 只指向它）：
      * 第二栏在切视图时会被 dropSplit 销毁，恢复不出两个窗口。 */
     if (state.editing && !dirtyAny() && state.current && cm) {
+      /* 分屏快照：切走时两栏都会被收掉，想切回来还是两栏就得先把
+       * 每一栏的「页面名 + 光标 + 滚动」记下来，回来时重建。 */
+      if (isSplit()) {
+        splitMemory = panes.map(p => ({
+          name: p.name || '',
+          linkName: p.linkName || null,
+          linked: !!p.linked,
+          line: p.cm ? p.cm.getCursor().line : 0,
+          ch: p.cm ? p.cm.getCursor().ch : 0,
+          scroll: p.cm ? p.cm.getScrollInfo().top : 0,
+        }));
+        splitDirMemory = splitDir;
+      } else {
+        splitMemory = null;
+      }
       // `cm` 是活动 pane 的编辑器镜像（app.js 顶部约定：别直接摸 panes[act]）
       const c = cm.getCursor();
       editBufferMemory.set(state.current.toLowerCase(), {
@@ -1282,26 +1301,6 @@ async function showPage(name, token) {
   if (!name) { showHome(token); return; }
   /* 切回刚才编辑过的那个 buffer → 直接回到编辑态并恢复光标（最小档）。
    * 只在同一页、没有别的编辑动作时才恢复；`openEditor` 自己会设 editing。 */
-  const _memKey = String(name).toLowerCase();
-  const _mem = editBufferMemory.get(_memKey);
-  if (_mem) {
-    const mem = _mem;
-    editBufferMemory.delete(_memKey);
-    openEditor(name, null, token);
-    // 内容异步加载，光标要等 load() 之后才能设
-    const wait = setInterval(() => {
-      if (!cm || cm.getValue() === undefined) return;
-      clearInterval(wait);
-      const max = cm.lineCount() - 1;
-      const line = Math.max(0, Math.min(mem.line, max));
-      const ch = Math.min(mem.ch, cm.getLine(line) ? cm.getLine(line).length : 0);
-      cm.setCursor({ line, ch });
-      if (mem.scroll) cm.scrollTo(0, mem.scroll);
-      cm.focus();
-    }, 30);
-    setTimeout(() => clearInterval(wait), 3000);
-    return;
-  }
   state.current = name;
   state.editing = false;
   addBuffer(name);
@@ -3056,6 +3055,9 @@ function openEditor(name, content, token, isJournal) {
     if (d) {
       toast(`有草稿（${relDate(new Date(d.ts).toISOString().slice(0, 19).replace('T', ' '))}），:w 覆盖 / 刷新丢掉`, 'warn');
     }
+    /* 切回编辑过的 buffer → 恢复光标（以及分屏）。放在 load 里是因为
+     * 内容和行数都到位了，才能把光标夹进行内。 */
+    restoreEditMemory(name);
   };
 
   if (content !== null && content !== undefined) {
@@ -3076,6 +3078,44 @@ function openEditor(name, content, token, isJournal) {
   });
   if (name) addBuffer(name);
   bumpTabline();
+}
+
+/* 恢复「切 buffer 时的编辑记忆」：光标、滚动，以及分屏的第二栏。
+ *
+ * 第二栏切走时被 dropSplit 销毁了（CodeMirror 实例跟着没了），只能重建。
+ * 只恢复**干净**的：脏 buffer 不记也不会被恢复（见 dispatch 里的注释）。
+ */
+function restoreEditMemory(name) {
+  const key = String(name || '').toLowerCase();
+  const mem = editBufferMemory.get(key);
+  if (!mem) return;
+  editBufferMemory.delete(key);
+  const snap = splitMemory && splitMemory.length > 1 ? splitMemory : null;
+  const dir = splitDirMemory;
+  splitMemory = null;
+
+  const place = (c, m) => {
+    if (!c) return;
+    const max = c.lineCount() - 1;
+    const line = Math.max(0, Math.min(m.line, max));
+    const ch = Math.min(m.ch, c.getLine(line) ? c.getLine(line).length : 0);
+    c.setCursor({ line, ch });
+    if (m.scroll) c.scrollTo(0, m.scroll);
+  };
+  if (!snap) { place(cm, mem); return; }
+  const other = snap[1];
+  if (!other || !other.name) { place(cm, mem); return; }
+  /* 先重建第二栏，再把两栏的光标都放回去。
+   * 不能先放第一栏：openSplit 内部会 setActivePane(1) 并 focus，
+   * 实测第一栏的光标会被它带回 0:0。 */
+  openSplit(other.name, dir).then(ok => {
+    if (!ok) { place(cm, mem); return; }
+    setTimeout(() => {
+      place(panes[0] && panes[0].cm, snap[0] || mem);
+      place(panes[1] && panes[1].cm, other);
+      if (panes[1] && panes[1].cm) panes[1].cm.focus();
+    }, 180);
+  });
 }
 
 function bumpTabline() {
