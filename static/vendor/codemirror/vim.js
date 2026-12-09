@@ -2923,7 +2923,104 @@ function initVim$1(CodeMirror) {
         return new Pos(line0, want);
       },
       indentAuto: function(cm, _args, ranges) {
-        cm.execCommand("indentAuto");
+        /* `=` 在 Markdown 里按**结构**重新缩进，而不是交给 CodeMirror 的
+         * `indentAuto`。
+         *
+         * 为什么不直接用 `cm.execCommand("indentAuto")`：markdown 模式
+         * **没有 indent() 定义**，那条命令等于空操作 —— 实测 `=j` / `==` /
+         * `gg=G` 在编辑器里正文一字不变。而 nvim 的 `=` 会按它自己的
+         * indentexpr 重排（无 filetype 时是归零，markdown 时按列表层级），
+         * 所以我们和 nvim 的差别不是「多做了」而是「什么都没做」。
+         *
+         * 为什么不能照搬 nvim 的归零行为：KB 正文是大量嵌套列表和 tab
+         * 大纲（实测 4696 行 tab 缩进列表、315 行空格缩进），归零等于
+         * 用户按一下 `gg=G` 就把整份笔记的结构清掉。要的是「按结构重排」。
+         *
+         * 规则（每行独立计算，只看它之前的行来定层级）：
+         *   · 空行            → 保持空
+         *   · 代码围栏内部    → 原样不动（缩进是内容的一部分）
+         *   · 列表项 `-`/`*`/`+`/`1.` → 按嵌套层级缩进（每层一个单位）
+         *   · 其它（续行/段落/引用） → 对齐到当前列表项的内容列
+         * 缩进单位跟随文档多数行（tab 文档就用 tab）。
+         */
+        var start = Math.min(ranges[0].anchor.line, ranges[0].head.line);
+        var end = Math.max(ranges[0].anchor.line, ranges[0].head.line);
+        // 行级选区时 head 在下一行行首，实际只到 head.line-1
+        if (ranges[0].head.ch === 0 && ranges[0].head.line > ranges[0].anchor.line) {
+          end--;
+        }
+        end = Math.min(end, cm.lastLine());
+
+        // 缩进单位：统计选中范围内（不足就看全文）tab 与 2/4 空格的比例
+        var tabN = 0, sp2 = 0, sp4 = 0;
+        var scanFrom = Math.max(cm.firstLine(), start - 200);
+        for (var i = scanFrom; i <= end; i++) {
+          var ln = cm.getLine(i) || '';
+          var m = /^([ \t]+)(?=[-*+] |\d+[.)] )/.exec(ln);
+          if (!m) continue;
+          if (m[1][0] === '\t') tabN++;
+          else if (m[1].length % 4 === 0) sp4++;
+          else sp2++;
+        }
+        var unit = (tabN >= sp4 && tabN >= sp2 && tabN > 0) ? '\t' : '  ';
+
+        var fence = null;            // 当前代码围栏的标记
+        var stack = [];              // 当前打开的列表项：{indent, markerLen}
+        var changed = 0;
+        for (var line = cm.firstLine(); line <= end; line++) {
+          var text = cm.getLine(line) || '';
+          var trimmed = text.replace(/^[ \t]+/, '');
+          if (line < start) {
+            // 选区之前的行只用来维护状态（围栏 / 列表栈）
+            var fm = /^(```|~~~)/.exec(trimmed);
+            if (fm) { fence = fence ? null : fm[1]; }
+            if (!fence) {
+              var lm0 = /^([ \t]*)([-*+] |\d+[.)] )/.exec(text);
+              if (lm0) stack.push({ indent: lm0[1].length, markerLen: lm0[2].length });
+              else if (trimmed) {/* 续行不影响栈 */}
+              else stack = [];
+            }
+            continue;
+          }
+          if (!trimmed) { stack = []; continue; }
+          var fm2 = /^(```|~~~)/.exec(trimmed);
+          if (fm2 || fence) {
+            if (fm2) fence = fence ? null : fm2[1];
+            stack = [];               // 围栏外的列表上下文不跨代码块
+            continue;                 // 围栏内（含围栏行）原样
+          }
+          var lm = /^([ \t]*)([-*+] |\d+[.)] )(.*)$/.exec(text);
+          if (lm) {
+            var rawIndent = lm[1];
+            /* 层级 = 缩进比本项更浅的祖先个数。
+             * 不能直接用 stack.length：兄弟项（同缩进）会把自己也算成子项，
+             * 实测「- a / - b / 2空格 - c」被重排成 0/1/2 三级。 */
+            var depth = 0;
+            for (var q = 0; q < stack.length; q++) {
+              if (stack[q].indent < rawIndent.length) depth++;
+            }
+            stack.length = depth;
+            var newIndent = unit.repeat(depth);
+            stack.push({ indent: rawIndent.length, markerLen: lm[2].length });
+            if (newIndent !== rawIndent) {
+              /* 只替换**缩进**那一段（0 → rawIndent.length）。
+               * 早先写成 newIndent + lm[2] + lm[3] 而区间只覆盖缩进，
+               * 标记和正文被重复插了一遍（'- b' → '- b- b'）。 */
+              cm.replaceRange(newIndent, { line: line, ch: 0 },
+                              { line: line, ch: rawIndent.length });
+              changed++;
+            }
+          } else {
+            // 续行 / 段落 / 引用：对齐到当前列表项的内容列
+            if (!stack.length) continue;
+            var want = unit.repeat(stack.length);
+            var cur = /^[ \t]*/.exec(text)[0];
+            if (cur !== want) {
+              cm.replaceRange(want, { line: line, ch: 0 }, { line: line, ch: cur.length });
+              changed++;
+            }
+          }
+        }
         return motions.moveToFirstNonWhiteSpaceCharacter(cm, ranges[0].anchor);
       },
       changeCase: function(cm, args, ranges, oldAnchor, newHead) {

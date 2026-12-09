@@ -4376,54 +4376,48 @@ class TestVisualLineCursor(Base):
                 '`d}` @%d:%d（文档 %r）与 nvim 不一致：期望 %r，实际 %r'
                 % (line, ch, doc, [want_cur, want_lines], got))
 
-    def test_indent_auto_is_noop_on_markdown(self):
-        """`=` 在 Markdown 编辑器里必须**是 no-op** —— 这是有意不对齐 nvim。
+    def test_indent_auto_restructures_markdown(self):
+        """`=` 按 Markdown 结构重排缩进：列表层级保留、代码块不动、不归零。
 
-        kb-issue 原来记的是「`=j`（无 filetype 纯文本）nvim 什么都不做，
-        我们却会 reindent」。用 nvim 0.12.2 实测，**两边都记反了**：
+        nvim 的 `=` 依赖 indentexpr：无 filetype 时把缩进**归零**、markdown 时
+        **拍平**列表嵌套。照搬会毁掉 KB 的正文（实测 4696 行 tab 大纲列表、
+        315 行空格缩进），所以这里按结构重排，并锁住三条不变量：
 
-            无 filetype，禁用 cindent/autoindent/indentexpr：
-              =j @0:0  '  alpha'/'    beta' → 'alpha'/'beta'     ← nvim 会归零
-              == @0:0  '  alpha'           → 'alpha'
-              gg=G     全部行              → 全部顶格
-            filetype=markdown：
-              gg=G  '- item','    - nested','        - deep'
-                    → '- item','- nested','- deep'             ← 列表嵌套被拍平
-
-        我们（CodeMirror markdown 模式没有 `indent()` 定义，`indentAuto`
-        空转）`=` 什么都不做。也就是说**我们比 nvim 更安全**：把 `=` 对齐
-        上去等于故意把用户的列表缩进、引用缩进全部清掉。KB 的正文就是
-        大量嵌套列表和 tab 大纲，这是数据损坏，不是「更贴近 nvim」。
-
-        所以本条锁的是「保持 no-op」，免得后来人照着 kb-issue 的旧记录
-        去「修」成 nvim 的归零行为。
+          · 嵌套层级**保留**（不会拍平，也不会归零）
+          · 每层一个缩进单位，兄弟项同级
+          · 围栏代码块内部原样不动
         """
         cases = (
-            ('- item\n    - nested\n        - deep', 0, ['=', '=']),
-            ('- item\n    - nested\n        - deep', 0, ['=', 'j']),
-            ('- item\n    - nested\n        - deep', 0, ['g', 'g', '=', 'G']),
-            ('> quote\n> more', 0, ['=', 'j']),
-            ('  alpha\n    beta', 0, ['=', 'j']),
+            # (原文, 期望)  —— 空格文档
+            ('- a\n        - b\n                - c', '- a\n  - b\n    - c'),
+            ('- a\n- b\n  - c', '- a\n- b\n  - c'),
+            ('- item\nbody text', '- item\n  body text'),
+            # tab 大纲：单位跟随文档（多数行是 tab），结构保持不变
+            ('- a\n\t- b\n\t\t- c', '- a\n\t- b\n\t\t- c'),
+            # 围栏代码块里的缩进是内容，不能动
+            ('- a\n```\n    x = 1\n```\nb', '- a\n```\n    x = 1\n```\nb'),
+            # 引用与普通段落本来就是顶格
+            ('> quote\n> more', '> quote\n> more'),
+            ('alpha\nbeta', 'alpha\nbeta'),
+            ('1. a\n2. b', '1. a\n2. b'),
         )
-        for doc, start, keys in cases:
+        for doc, want in cases:
             self.page.evaluate(
                 "(a) => { const cm = window.cm; const v = cm.state.vim;"
                 "  if (v && v.visualMode) CodeMirror.Vim.exitVisualMode(cm);"
-                "  cm.setValue(a[0]); cm.clearHistory(); cm.focus();"
-                "  cm.setCursor({line: a[1], ch: 0}); cm.scrollTo(0, 0); }",
-                [doc, start])
+                "  if (v && v.insertMode) CodeMirror.Vim.exitInsertMode(cm);"
+                "  cm.setValue(a); cm.clearHistory(); cm.focus();"
+                "  cm.setCursor({line: 0, ch: 0}); }", doc)
             self.page.keyboard.press('Escape')
             self.page.keyboard.press('Escape')
-            self.page.wait_for_timeout(150)
-            for k in keys:
+            self.page.wait_for_timeout(140)
+            for k in ('g', 'g', '=', 'G'):
                 self.page.keyboard.press(k)
-                self.page.wait_for_timeout(130)
-            self.page.wait_for_timeout(260)
+                self.page.wait_for_timeout(110)
+            self.page.wait_for_timeout(280)
             got = self.page.evaluate("() => window.cm.getValue()")
-            self.assertEqual(
-                got, doc,
-                '`%s` 不该改动 Markdown 正文（nvim 会拍平列表缩进，我们故意不对齐）。'
-                ' 期望 %r，实际 %r' % (''.join(keys), doc, got))
+            self.assertEqual(got, want, '`gg=G` 对 %r 期望 %r，实际 %r' % (doc, want, got))
+
 
     def test_visual_line_operator_still_covers_all_lines(self):
         """列夹紧不能反过来打坏视觉行 operator（`VjrX`/`VjjrX` 必须覆盖每一行）。"""
