@@ -1299,6 +1299,18 @@ async function showHome(token) {
 
 async function showPage(name, token) {
   if (!name) { showHome(token); return; }
+  /* 这个 buffer 有编辑记忆 → 直接走编辑页（openEditor 的 load() 会把
+   * 光标和分屏恢复出来）。
+   *
+   * 为什么在这里判、而不是只靠 openEditor：点 tab / ]b 走的是 showPage
+   * （阅读视图），根本不经过 openEditor，于是「切回来还是编辑态」失效
+   * （实测回归：editing=false）。`navigate('edit', …)` 那条路也经过这里吗？
+   * 不经过 —— 它走 dispatch 的 edit 分支，那个由 openEditor 自己恢复。
+   * 所以两条入口都要能恢复，这里只管「阅读视图入口」。 */
+  if (editBufferMemory.has(String(name).toLowerCase())) {
+    openEditor(name, null, token);
+    return;
+  }
   /* 切回刚才编辑过的那个 buffer → 直接回到编辑态并恢复光标（最小档）。
    * 只在同一页、没有别的编辑动作时才恢复；`openEditor` 自己会设 editing。 */
   state.current = name;
