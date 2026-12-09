@@ -258,9 +258,13 @@ class TestRewriteLinks(unittest.TestCase):
         _sync_refs(self.conn, pid, self._content())
         old_before = [r[0] for r in self.conn.execute(
             "SELECT target_name FROM refs WHERE source_id=? AND kind='link'", (pid,))]
-        # refs 里存的是正文里**首次出现时的原样大小写**，所以是 'old'
-        # （正文第三条是 [[old]]）。这不是 bug —— 大小写不敏感只体现在匹配上。
-        self.assertEqual(sorted(old_before), ["Other", "old"])
+        # 正文里 [[Old]] / [[Old|别名]] / [[old]] 三条指向同一个目标，refs 只留一条。
+        # 但**留哪一条的大小写是不确定的**：extract_links 返回 set，
+        # _sync_refs 用 setdefault(casefold, 原样) 保留「第一个」，
+        # 而 set 的迭代顺序受字符串哈希随机化影响、每个进程都不同。
+        # 所以不能断言 'old'（原来就是这么写的，于是这条测试时好时坏：
+        # 实测 6 次里 2 次通过）。
+        self.assertEqual(sorted(x.casefold() for x in old_before), ["old", "other"])
 
         after, n = rewrite_links(self._content(), "Old", "New")
         self.assertEqual(n, 3)
