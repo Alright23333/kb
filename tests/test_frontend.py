@@ -4261,6 +4261,13 @@ class TestVisualLineCursor(Base):
                                     '切回来应该还是两栏，实际 %r' % st)
             self.assertEqual(st['cursors'][1], '2:1',
                              '第二栏光标应该回到 2:1，实际 %r' % st)
+            # 两栏的名字必须是各自的页面，不能都被第二栏覆盖。
+            # 实测踩过：openSplit 末尾 `state.current = p1.name`，
+            # 而 pane 名字是从 state.current 镜像下去的 → 两栏都叫 B。
+            names = json.loads(self.page.evaluate(
+                "() => JSON.stringify(panes.map(p => (p.name || '').toLowerCase()))"))
+            self.assertEqual(names[:2], [A.lower(), B.lower()],
+                             '两栏的页面名应该各自独立，实际 %r' % names)
         finally:
             for n in (A, B):
                 self.page.goto(URL + '/', wait_until='domcontentloaded')

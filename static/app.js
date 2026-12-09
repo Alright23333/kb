@@ -3113,6 +3113,11 @@ function restoreEditMemory(name) {
     setTimeout(() => {
       place(panes[0] && panes[0].cm, snap[0] || mem);
       place(panes[1] && panes[1].cm, other);
+      /* openSplit 末尾会 `state.current = p1.name`（第二栏），而 pane 的
+       * 名字是从 state.current 镜像下去的 —— 恢复完必须把第一栏的名字
+       * 写回去，否则两栏都叫第二栏的页面名（实测 panes[0].name 变成 B）。 */
+      if (panes[0]) panes[0].name = (snap[0] && snap[0].name) || mem.name;
+      if (panes[1] && other.name) panes[1].name = other.name;
       if (panes[1] && panes[1].cm) panes[1].cm.focus();
     }, 180);
   });
