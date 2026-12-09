@@ -2833,6 +2833,82 @@ class TestYySystemClipboard(Base):
                              'yiw 复制了整行而不只是词: %r' % (got,))
 
 
+class TestTodoWeekGroups(Base):
+    """任务页：按周分组（周一起点）+ 去重（完成状态 + 标题 + 日期）。"""
+
+    PAGE = '__e2e-todoweek'
+
+    CREATE_JS = TestChineseInput.CREATE_JS
+    PURGE_JS = TestChineseInput.PURGE_JS
+
+    def setUp(self):
+        super().setUp()
+        self.page.goto(URL + '/', wait_until='domcontentloaded')
+        self.page.wait_for_timeout(700)
+
+    def tearDown(self):
+        try:
+            self.page.goto(URL + '/', wait_until='domcontentloaded')
+            self.page.wait_for_timeout(300)
+            self.page.evaluate(self.PURGE_JS, self.PAGE)
+        finally:
+            super().tearDown()
+
+    def _render(self, content):
+        name = self.PAGE
+        self.page.evaluate(self.PURGE_JS, name)
+        self.page.evaluate(self.CREATE_JS, [name, content])
+        self.page.goto(URL + '/todo', wait_until='networkidle')
+        self.page.wait_for_timeout(2200)
+        self.page.evaluate("(n) => localStorage.setItem('kb-task-page-current', n)", name)
+        self.page.reload(wait_until='networkidle')
+        self.page.wait_for_timeout(2400)
+        return self.page.evaluate(
+            "() => ({ count: (document.querySelector('#todo-count')||{}).textContent,"
+            "  groups: [...document.querySelectorAll('#todo-body .row-group')].map(e => e.textContent.trim()),"
+            "  titles: [...document.querySelectorAll('#todo-body .task-title')].map(e => e.textContent.trim()) })")
+
+    def test_week_starts_on_monday(self):
+        """每组标题里的日期区间必须以**周一**开头。
+
+        实测踩过：第一版用 (n+4)%7，把周日当成一周的第一天，
+        2026-12-13（周日）被分进了「下周」。正确的是 (n+3)%7。
+        """
+        import datetime
+        today = datetime.date.today()
+        # 用「明天」：今天会落进「今天」组，明天才进周分组。
+        # 周日时的明天是下周一，所以断言里用 <= 而不是相等。
+        tomorrow = today + datetime.timedelta(days=1)
+        r = self._render('p2 %s 未来的任务\n' % tomorrow.isoformat())
+        # 只验带日期区间的分组（本周/下周）；「第 N 周」只有周序号，不比日期
+        weeks = [g for g in r['groups'] if '~' in g]
+        self.assertTrue(weeks, '应该有周分组，实际 %r' % r['groups'])
+        for g in weeks:
+            # 标题形如「本周（12-07~12-13） · 1」→ 只取括号里的区间
+            rng = g.split('（')[1].split('）')[0]
+            lo, hi = rng.split('~')
+            lo = datetime.date(today.year, int(lo.split('-')[0]), int(lo.split('-')[1]))
+            hi = datetime.date(today.year, int(hi.split('-')[0]), int(hi.split('-')[1]))
+            self.assertEqual(lo.weekday(), 0,
+                             '周分组起点应该是周一，实际 %s 是 %s' % (lo, lo.strftime('%A')))
+            self.assertEqual((hi - lo).days, 6,
+                             '周分组应该正好 7 天，实际 %s~%s' % (lo, hi))
+            self.assertLessEqual(lo, today, '今天 %s 不该落在还没到的周里（%s）' % (today, lo))
+
+    def test_dedupe_keeps_distinct_dates(self):
+        """完全相同的任务去重；同标题不同日期的是不同任务，都保留。"""
+        r = self._render(
+            'p2 2099-01-05 重复的任务\n'
+            'p2 2099-01-05 重复的任务\n'
+            'p1 2099-01-05 同名不同日期\n'
+            'p1 2099-01-06 同名不同日期\n')
+        self.assertIn('去重 1', r['count'], '应该报告去重 1 条，实际 %r' % r['count'])
+        dup = [t for t in r['titles'] if t.startswith('重复的任务')]
+        same = [t for t in r['titles'] if t.startswith('同名不同日期')]
+        self.assertEqual(len(dup), 1, '完全相同的任务应只留一条，实际 %r' % dup)
+        self.assertEqual(len(same), 2, '同标题不同日期应都保留，实际 %r' % same)
+
+
 class TestQuickAddTaskPriority(Base):
     """任务快捷添加：输入框里带优先级必须生效，不能永远 p2。"""
 

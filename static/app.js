@@ -1601,26 +1601,89 @@ async function showTodo(token) {
   }
 }
 
+/* ── 日期 → 周的工具（周起点固定为周一，与 Logseq 日记惯例一致）── */
+function _d2n(d) {              // 'YYYY-MM-DD' → 一个可比较的整数序号
+  const [y, m, dd] = d.split('-').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, dd) / 864e5);
+}
+function _weekStart(d) {       // 该日期所在周的周一
+  const n = _d2n(d);
+  /* 1970-01-01 是**周四**（getUTCDay() = 4），所以
+   *   星期几 = (n + 4) % 7     （0 = 周日）
+   * 要让**周一**为 0，还需再减 1： (n + 3) % 7。
+   * 写成 (n+4)%7 会把周日当成本周第一天，实测 2026-12-13（周日）
+   * 被分到「下周」而不是「本周」。 */
+  const dow = (n + 3) % 7;
+  return n - dow;
+}
+function _fmtDay(n) {
+  return new Date(n * 864e5).toISOString().slice(0, 10);
+}
+
+/* 去重：完成状态 + 标题 + 日期（due 优先，没有 due 就看起始日）三者都相同才算同一个。
+ * 只按标题会误删「同名但不同日期/优先级」的真任务；整行原文又太保守
+ * （同一任务在另一页可能只是缩进或链接写法不同）。 */
+function _dedupeTasks(list) {
+  const seen = new Set();
+  const out = [];
+  for (const t of list) {
+    const key = [t.done ? '1' : '0', t.title.trim().toLowerCase(),
+                 t.due || t.start || ''].join('\u0000');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
 function renderTasks(tasks) {
   const today = todayStr();
-  const todoSrc = taskPage();
-  const open = tasks.filter(t => !t.done);
-  const done = tasks.filter(t => t.done);
+  const openAll = _dedupeTasks(tasks.filter(t => !t.done));
+  const doneAll = _dedupeTasks(tasks.filter(t => t.done));
+  const dupes = (tasks.length - _dedupeTasks(tasks).length);
 
   const group = (title, list) => {
     if (!list.length) return '';
     return `<div class="row-group">${title} · ${list.length}</div>` + list.map(t => taskRow(t, today)).join('');
   };
 
-  const overdue = open.filter(t => t.due && t.due < today);
-  const dueToday = open.filter(t => t.due === today);
-  const soon = open.filter(t => t.due && t.due > today);
-  const noDue = open.filter(t => !t.due);
+  /* 有效日期：有 due: 就用 due，否则用行的起始日期。
+   * 任务行形如 `p2 2026-12-10 标题 due:2026-12-12`，起始日期是必填的，
+   * 只认 due 会让「写了日期但没写 due:」的任务全部掉进「无截止日」
+   * （实测：一条 2099 年的任务被归进无截止日）。 */
+  const eff = (t) => t.due || t.start || null;
+  const overdue = openAll.filter(t => eff(t) && eff(t) < today);
+  const dueToday = openAll.filter(t => eff(t) === today);
+  const later = openAll.filter(t => eff(t) && eff(t) > today);
+  const noDue = openAll.filter(t => !eff(t));
 
-  $('todo-count').textContent = open.length + ' 未完成';
+  /* 「以后」按周摊开：本周 / 下周 / 更晚。周起点是周一。
+   * 周标签带日期区间，一眼能看出是哪一周。 */
+  const w0 = _weekStart(today);
+  const thisWeek = later.filter(t => _weekStart(eff(t)) === w0);
+  const nextWeek = later.filter(t => _weekStart(eff(t)) === w0 + 7);
+  const farLater = later.filter(t => _weekStart(eff(t)) > w0 + 7);
+  const weekLabel = (title, off, list) =>
+    group(`${title}（${_fmtDay(w0 + off).slice(5)}~${_fmtDay(w0 + off + 6).slice(5)}）`, list);
+  const farWeeks = [];
+  {
+    const byWeek = new Map();
+    for (const t of farLater) {
+      const k = _weekStart(eff(t));
+      if (!byWeek.has(k)) byWeek.set(k, []);
+      byWeek.get(k).push(t);
+    }
+    for (const k of [...byWeek.keys()].sort((a, b) => a - b)) {
+      farWeeks.push(weekLabel('第' + (Math.round((k - w0) / 7) + 1) + '周', k - w0, byWeek.get(k)));
+    }
+  }
+
+  $('todo-count').textContent = openAll.length + ' 未完成' + (dupes ? `（去重 ${dupes}）` : '');
   $('todo-body').innerHTML =
-    group('逾期', overdue) + group('今天', dueToday) + group('以后', soon) +
-    group('无截止日', noDue) + (done.length ? `<div class="row-group">已完成 · ${done.length}</div>` + done.slice(0, 20).map(t => taskRow(t, today)).join('') : '')
+    group('逾期', overdue) + group('今天', dueToday) +
+    weekLabel('本周', 0, thisWeek) + weekLabel('下周', 7, nextWeek) + farWeeks.join('') +
+    group('无截止日', noDue) +
+    (doneAll.length ? `<div class="row-group">已完成 · ${doneAll.length}</div>` + doneAll.slice(0, 20).map(t => taskRow(t, today)).join('') : '')
     || '<div class="empty">没有任务</div>';
 
   $('todo-body').querySelectorAll('.task .box').forEach(box => {
