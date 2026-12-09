@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from database import get_db, DB_PATH
-from parse import parse as parse_content, find_link_lines
+from parse import parse as parse_content, find_link_lines, rewrite_links
 from search import build_search_query, rerank_by_name, make_snippet
 
 router = APIRouter()
@@ -191,7 +191,39 @@ async def _rename_page(db: aiosqlite.Connection, page_id: int, old_name: str, ne
     # 3. Update page name
     await db.execute("UPDATE pages SET name = ? WHERE id = ?", (new_name, page_id))
 
-    # 4. Rewrite inbound links.
+    # 3b. Version history is keyed by page NAME (not FK) so that versions
+    #     survive deletion. That also means a rename orphans them: after
+    #     renaming, GET /pages/<new>/versions returned [] while the old rows
+    #     stayed under the old name — the page's own history silently vanished
+    #     from the UI. Move them along with the page.
+    await db.execute(
+        "UPDATE page_versions SET page_name = ? WHERE page_name = ? COLLATE NOCASE",
+        (new_name, old_name),
+    )
+
+    # 4. Rewrite the actual `[[..]]` text in every page that links here.
+    #
+    # 这一层之前完全缺失：refs 改了、正文没改。后果是
+    #   · 引用页的正文里还是旧名（磁盘真值）
+    #   · 断链报告把它当「指向不存在的页」
+    #   · 再搜旧名还能搜到
+    # 用户的原话就是「复查这个 kb-mcp 的 rename 工具，是不是真的可以
+    # 自动重写其他页面的引用」—— 答案是之前不可以。
+    #
+    # ⚠️ 必须在**下面那条 UPDATE refs 之前**先取 source 行：
+    # 那条 UPDATE 会把 target_name 全部改成新名，之后按旧名再查就是空集
+    # （第一版就是这么写废的 —— 逻辑齐全、一行没改，因为查不到）。
+    rows = await _fetchall(
+        db,
+        """
+        SELECT DISTINCT p.id AS id, p.content AS content
+        FROM refs r JOIN pages p ON p.id = r.source_id
+        WHERE r.target_name = ? COLLATE NOCASE AND r.kind = 'link'
+        """,
+        (old_name,),
+    )
+
+    # 5. Rewrite the refs index.
     # Only kind='link': a tag ref comes from the page *content* (#tag), not
     # from a page name. Rewriting tag refs here turned "#画画" into the
     # phantom tag "绘画-练习日志" when the page 画画 was renamed.
@@ -200,6 +232,18 @@ async def _rename_page(db: aiosqlite.Connection, page_id: int, old_name: str, ne
         "AND kind = 'link'",
         (new_name, old_name),
     )
+
+    # 6. Apply the text rewrite. _sync 会重建 refs，所以放在 refs UPDATE 之后。
+    for src in rows:
+        new_content, n = rewrite_links(src["content"] or "", old_name, new_name)
+        if not n:
+            continue
+        await db.execute(
+            "UPDATE pages SET content = ?, updated_at = datetime('now', 'localtime') "
+            "WHERE id = ?",
+            (new_content, src["id"]),
+        )
+        await _sync(db, src["id"], new_content)
 
 
 # ── Custom CSS ─────────────────────────────────────────────────

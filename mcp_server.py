@@ -45,6 +45,7 @@ import sqlite3
 from datetime import datetime
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from search import build_search_query, rerank_by_name, make_snippet
 
 # Pin the process timezone before any timestamp is written: the DB stores
@@ -210,7 +211,7 @@ def get_page(name: str) -> str:
             "SELECT * FROM pages WHERE name = ? COLLATE NOCASE", (name,)
         ).fetchone()
         if not row:
-            return f"Page '{name}' not found"
+            raise ToolError(f"Page '{name}' not found")
 
         tags = [r["target_name"] for r in conn.execute(
             "SELECT target_name FROM refs WHERE source_id=? AND kind='tag'",
@@ -261,7 +262,7 @@ def create_page(name: str, content: str) -> str:
             "SELECT id FROM pages WHERE name=? COLLATE NOCASE", (name.strip(),)
         ).fetchone()
         if dup:
-            return f"Error: Page '{name}' already exists"
+            raise ToolError(f"Page '{name}' already exists")
 
         cur = conn.execute(
             "INSERT INTO pages (name, content) VALUES (?, ?)",
@@ -273,7 +274,7 @@ def create_page(name: str, content: str) -> str:
         return f"Created page '{name}' (id={page_id})"
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -293,7 +294,7 @@ def update_page(name: str, content: str) -> str:
             "SELECT id FROM pages WHERE name=? COLLATE NOCASE", (name,)
         ).fetchone()
         if not row:
-            return f"Error: Page '{name}' not found"
+            raise ToolError(f"Page '{name}' not found")
         page_id = row["id"]
 
         conn.execute("UPDATE pages SET content=?, updated_at=datetime('now','localtime') WHERE id=?",
@@ -306,7 +307,7 @@ def update_page(name: str, content: str) -> str:
         return f"Updated page '{name}'"
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -327,7 +328,7 @@ def append_to_page(name: str, content: str) -> str:
     try:
         new_content = _append(conn, name, content)
         if new_content is None:
-            return f"Error: Page '{name}' not found"
+            raise ToolError(f"Page '{name}' not found")
         conn.commit()
         return (
             f"Appended {len(content)} chars to '{name}' "
@@ -335,7 +336,7 @@ def append_to_page(name: str, content: str) -> str:
         )
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -353,7 +354,7 @@ def append_to_journal(content: str, date: str | None = None) -> str:
     if not date:
         date = datetime.now().strftime("%Y-%m-%d")
     elif not re.match(r"^\d{4}-\d{2}-\d{2}$", date.strip()):
-        return "Error: date must look like YYYY-MM-DD"
+        raise ToolError("date must look like YYYY-MM-DD")
     date = date.strip()
 
     conn = _db()
@@ -370,7 +371,7 @@ def append_to_journal(content: str, date: str | None = None) -> str:
         return f"Created journal {date} with {len(content)} chars"
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -418,13 +419,13 @@ def delete_lines(name: str, start_line: int, end_line: int) -> str:
             "SELECT id, content FROM pages WHERE name=? COLLATE NOCASE", (name,)
         ).fetchone()
         if not row:
-            return f"Error: Page '{name}' not found"
+            raise ToolError(f"Page '{name}' not found")
         if start_line < 1 or end_line < start_line:
-            return f"Error: invalid range {start_line}-{end_line}"
+            raise ToolError(f"invalid range {start_line}-{end_line}")
 
         lines = row["content"].split("\n")
         if start_line > len(lines):
-            return f"Error: start_line {start_line} beyond page ({len(lines)} lines)"
+            raise ToolError(f"start_line {start_line} beyond page ({len(lines)} lines)")
         end = min(end_line, len(lines))
 
         deleted = lines[start_line - 1 : end]
@@ -442,7 +443,7 @@ def delete_lines(name: str, start_line: int, end_line: int) -> str:
         return f"Deleted {len(deleted)} line(s) from '{name}':\n{preview}"
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -522,7 +523,7 @@ def rename_page(old_name: str, new_name: str) -> str:
     old_name = old_name.strip()
     new_name = new_name.strip()
     if not new_name:
-        return "Error: new name must not be empty"
+        raise ToolError("new name must not be empty")
 
     conn = _db()
     try:
@@ -530,7 +531,7 @@ def rename_page(old_name: str, new_name: str) -> str:
             "SELECT id FROM pages WHERE name=? COLLATE NOCASE", (old_name,)
         ).fetchone()
         if not row:
-            return f"Error: Page '{old_name}' not found"
+            raise ToolError(f"Page '{old_name}' not found")
         page_id = row["id"]
 
         if new_name.casefold() == old_name.casefold():
@@ -541,7 +542,7 @@ def rename_page(old_name: str, new_name: str) -> str:
             (new_name, page_id),
         ).fetchone()
         if dup:
-            return f"Error: Page '{new_name}' already exists"
+            raise ToolError(f"Page '{new_name}' already exists")
 
         # Pre-delete refs that would collide (page links both old and new names)
         conn.execute(
@@ -556,6 +557,30 @@ def rename_page(old_name: str, new_name: str) -> str:
             (old_name, new_name),
         )
         conn.execute("UPDATE pages SET name=? WHERE id=?", (new_name, page_id))
+        # Version history is keyed by page name, so move it along too —
+        # otherwise the page's own history disappears from the UI after a rename.
+        conn.execute(
+            "UPDATE page_versions SET page_name=? WHERE page_name=? COLLATE NOCASE",
+            (new_name, old_name),
+        )
+        # Rewrite the actual `[[..]]` text in every linking page.
+        # Previously only the refs index was updated: the pages still said
+        # `[[OldName]]` on disk, so the rename looked successful while every
+        # backlink was broken.
+        #
+        # ⚠️ 必须在下面那条 UPDATE refs **之前**取 source 行：那条 UPDATE 会把
+        # target_name 全改成新名，之后按旧名再查就是空集（第一版这么写废了，
+        # 逻辑齐全却一行没改）。
+        from parse import rewrite_links
+        src_rows = conn.execute(
+            """
+            SELECT DISTINCT p.id AS id, p.content AS content
+            FROM refs r JOIN pages p ON p.id = r.source_id
+            WHERE r.target_name = ? COLLATE NOCASE AND r.kind = 'link'
+            """,
+            (old_name,),
+        ).fetchall()
+
         # Only kind='link': a tag ref comes from the page *content* (#tag), not
         # from a page name. Rewriting tag refs here turned "#画画" into the
         # phantom tag "绘画-练习日志" when the page 画画 was renamed.
@@ -564,11 +589,26 @@ def rename_page(old_name: str, new_name: str) -> str:
             "AND kind='link'",
             (new_name, old_name),
         )
+
+        rewritten = 0
+        for src in src_rows:
+            new_content, n = rewrite_links(src["content"] or "", old_name, new_name)
+            if not n:
+                continue
+            conn.execute(
+                "UPDATE pages SET content=?, updated_at=datetime('now','localtime') "
+                "WHERE id=?",
+                (new_content, src["id"]),
+            )
+            _sync_refs(conn, src["id"], new_content)
+            rewritten += n
+
         conn.commit()
-        return f"Renamed '{old_name}' → '{new_name}'"
+        return (f"Renamed '{old_name}' → '{new_name}' "
+                f"(rewrote {rewritten} link(s) in {len(src_rows)} page(s))")
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -587,13 +627,13 @@ def delete_page(name: str) -> str:
             "SELECT id FROM pages WHERE name=? COLLATE NOCASE", (name.strip(),)
         ).fetchone()
         if not row:
-            return f"Error: Page '{name}' not found"
+            raise ToolError(f"Page '{name}' not found")
         conn.execute("DELETE FROM pages WHERE id=?", (row["id"],))
         conn.commit()
         return f"Deleted page '{name}' (restorable via restore_page_version)"
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
@@ -684,7 +724,7 @@ def restore_page_version(name: str, version_id: int) -> str:
             (version_id, name.strip()),
         ).fetchone()
         if not ver:
-            return f"Error: Version {version_id} of '{name}' not found"
+            raise ToolError(f"Version {version_id} of '{name}' not found")
 
         row = conn.execute(
             "SELECT id FROM pages WHERE name=? COLLATE NOCASE", (name.strip(),)
@@ -708,7 +748,7 @@ def restore_page_version(name: str, version_id: int) -> str:
         return f"Restored '{name}' to version {version_id}"
     except Exception as e:
         conn.rollback()
-        return f"Error: {e}"
+        raise ToolError(f"{e}")
     finally:
         conn.close()
 
