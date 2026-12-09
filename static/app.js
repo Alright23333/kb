@@ -778,9 +778,13 @@ function navigate(target, arg, opts) {
 /* 编辑器里保护未保存改动。
  * 心智模型借自 vim 的 E37（no write since last change）：
  * 有改动就不静默换页，先让用户选 保存 / 丢弃 / 取消。 */
-/* 最小档的「切 buffer 不丢编辑态」记忆：只记最近一个编辑过的 buffer
- * （名字 + 光标 + 滚动位置）。完整档（每个 buffer 各记一份）见 kb-issue。 */
-let lastEditBuffer = null;
+/* 「切 buffer 不丢编辑态」的记忆：每个 buffer 各记一份
+ * （名字 → 光标 + 滚动位置），切回来时各自恢复。
+ *
+ * 分屏只记**活动的那一个**：`:vsplit` 的第二栏在切视图时会被 dropSplit
+ * 销毁（它的 CodeMirror 实例跟着没了），记忆再全也恢复不出两个窗口。
+ * 分屏恢复要重建两栏，那是更大的改动，见 kb-issue。 */
+const editBufferMemory = new Map();
 let pendingNav = null;
 let navGuardBusy = false;
 
@@ -837,18 +841,21 @@ function dispatch(target, arg) {
      * 我们原来在这里无条件 state.editing = false，于是从编辑页点 tab 或按
      * ]b 就再也回不去，用户必须先重新点「编辑」。
      *
-     * 只记**干净**的那一个：有未保存改动时 guardDirtyNav 已经先问过了
+     * 只记**干净的**：有未保存改动时 guardDirtyNav 已经先问过了
      * （保存/丢弃/留下），到这里还脏说明用户选了留下，不该被记住后静默丢弃。
-     * 分屏也不参与（多窗口各有各的 pane，记一个会串页）。 */
-    if (state.editing && !dirtyAny() && !isSplit() && state.current) {
+     * 分屏时记的是**活动 pane**（`state.current`/`cm` 只指向它）：
+     * 第二栏在切视图时会被 dropSplit 销毁，恢复不出两个窗口。 */
+    if (state.editing && !dirtyAny() && state.current && cm) {
       // `cm` 是活动 pane 的编辑器镜像（app.js 顶部约定：别直接摸 panes[act]）
-      const c = cm ? cm.getCursor() : null;
-      lastEditBuffer = {
-        name: state.current,
-        line: c ? c.line : 0,
-        ch: c ? c.ch : 0,
-        scroll: cm ? cm.getScrollInfo().top : 0,
-      };
+      const c = cm.getCursor();
+      editBufferMemory.set(state.current.toLowerCase(), {
+        name: state.current, line: c.line, ch: c.ch,
+        scroll: cm.getScrollInfo().top,
+      });
+      /* 记满 50 个就丢最旧的，避免长会话里无限增长 */
+      while (editBufferMemory.size > 50) {
+        editBufferMemory.delete(editBufferMemory.keys().next().value);
+      }
     }
     state.editing = false;
     if (isSplit() && !dirtyAny()) dropSplit(true);
@@ -1275,10 +1282,11 @@ async function showPage(name, token) {
   if (!name) { showHome(token); return; }
   /* 切回刚才编辑过的那个 buffer → 直接回到编辑态并恢复光标（最小档）。
    * 只在同一页、没有别的编辑动作时才恢复；`openEditor` 自己会设 editing。 */
-  if (lastEditBuffer && lastEditBuffer.name
-      && lastEditBuffer.name.toLowerCase() === String(name).toLowerCase()) {
-    const mem = lastEditBuffer;
-    lastEditBuffer = null;
+  const _memKey = String(name).toLowerCase();
+  const _mem = editBufferMemory.get(_memKey);
+  if (_mem) {
+    const mem = _mem;
+    editBufferMemory.delete(_memKey);
     openEditor(name, null, token);
     // 内容异步加载，光标要等 load() 之后才能设
     const wait = setInterval(() => {
